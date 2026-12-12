@@ -3,7 +3,8 @@ use crate::adapters::{get_mcp_servers, ServerInfo};
 use crate::core::doctor::{run_doctor, CheckStatus, DiagnosticReport};
 use crate::core::mcp::{get_mcp_workspace_status, mcp_disable, mcp_enable};
 use crate::core::plugin::{get_plugin_workspace_status, plugin_install, plugin_remove};
-use crate::core::skill::{get_skill_workspace_status, skill_add, skill_remove, skill_update};
+use crate::core::skill::get_skill_workspace_status;
+use crate::core::skill_history::tracked::Action;
 use crate::paths::{
     get_agent_mcp_config_path, get_catalog_plugin_dir, get_catalog_skill_dir, get_skill_path,
     home_dir,
@@ -39,16 +40,30 @@ pub enum Overlay {
     Discard,
     Remove,
     Repair,
+    Save,
+    Sets,
+    Overwrite,
+    DeleteSet,
+    History,
+    Undo,
 }
 impl Overlay {
     pub fn is_review(self) -> bool {
         matches!(
             self,
-            Self::Apply | Self::Update | Self::Discard | Self::Remove | Self::Repair
+            Self::Apply
+                | Self::Update
+                | Self::Discard
+                | Self::Remove
+                | Self::Repair
+                | Self::Overwrite
+                | Self::DeleteSet
+                | Self::Undo
         )
     }
 }
 pub struct App {
+    pub(super) work: super::workspace::Workspace,
     pub filter: Filter,
     pub overlay: Option<Overlay>,
     pub overlay_scroll: u16,
@@ -115,6 +130,7 @@ impl App {
         plugin_list_state.select(Some(0));
 
         let mut app = Self {
+            work: Default::default(),
             filter: Filter::All,
             overlay: None,
             overlay_scroll: 0,
@@ -166,6 +182,17 @@ impl App {
                 errors.push(error.to_string());
             }
         }
+        self.work.descriptions = self
+            .skills
+            .iter()
+            .filter_map(|s| {
+                let data = std::fs::read_to_string(self.skill_editor_path(&s.name)?).ok()?;
+                Some((
+                    s.name.clone(),
+                    crate::catalog::store::parse_skill_frontmatter(&data).description,
+                ))
+            })
+            .collect();
         self.marked.retain(|name| {
             self.skills
                 .iter()
@@ -209,6 +236,15 @@ impl App {
                 Some("ホームから起動しています。プロジェクト内で acm を起動してください。".into());
             return;
         }
+        if let Err(e) = self.save_position() {
+            self.status_message = Some(e.to_string());
+            return;
+        }
+        self.search_query.clear();
+        self.filter = Filter::All;
+        self.saved = Default::default();
+        self.work.matrix = false;
+        self.work.column = 0;
         self.marked.clear();
         self.is_home_scope = !self.is_home_scope;
         if self.is_home_scope {
@@ -228,13 +264,32 @@ impl App {
         self.doctor_report = None;
         self.preview_scroll = 0;
         self.refresh();
+        if let Err(e) = self.restore_position() {
+            self.status_message = Some(e.to_string());
+        }
     }
 
     pub fn filtered_skills(&self) -> Vec<&SkillStatus> {
         let q = self.search_query.to_lowercase();
         self.skills
             .iter()
-            .filter(|s| Row::Skill(s).matches(self.filter, &q))
+            .filter(|s| {
+                if !Row::Skill(s).matches(self.filter, "") {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                let name = s.name.to_lowercase();
+                let description = self
+                    .work
+                    .descriptions
+                    .get(&s.name)
+                    .map(|v| v.to_lowercase())
+                    .unwrap_or_default();
+                q.split_whitespace()
+                    .all(|word| name.contains(word) || description.contains(word))
+            })
             .collect()
     }
     pub fn filtered_mcps(&self) -> Vec<&McpStatus> {
@@ -252,7 +307,7 @@ impl App {
             .collect()
     }
 
-    fn select(&mut self, index: usize) {
+    pub(super) fn select(&mut self, index: usize) {
         let count = self.rows().len();
         let index = index.min(count.saturating_sub(1));
         let (selected, state) = match self.active_tab {
@@ -431,30 +486,7 @@ impl App {
     fn apply_changes(&mut self, targets: &[TargetName]) {
         let root = self.project_root.clone();
         match self.active_tab {
-            ActiveTab::Skills => {
-                let Some(skill) = self
-                    .filtered_skills()
-                    .get(self.selected_skill_index)
-                    .cloned()
-                    .cloned()
-                else {
-                    return self.no_selection();
-                };
-                self.perform_targets(
-                    &format!("スキルの配布先を変更  {}", skill.name),
-                    targets,
-                    |target| {
-                        let disable = skill.targets.contains(&target);
-                        if disable {
-                            skill_remove(&root, &skill.name, &[target])?;
-                            Ok("解除しました".into())
-                        } else {
-                            skill_add(&root, &skill.name, &[target], None)?;
-                            Ok("追加しました".into())
-                        }
-                    },
-                );
-            }
+            ActiveTab::Skills => unreachable!(),
             ActiveTab::Mcp => {
                 let Some(mcp) = self
                     .filtered_mcps()
@@ -674,103 +706,46 @@ impl App {
         self.refresh_after_action();
     }
 
-    fn update_selected(&mut self) {
+    fn update_plugin(&mut self) {
         let root = self.project_root.clone();
         let targets = self.targets.clone();
-        match self.active_tab {
-            ActiveTab::Skills => {
-                let Some(skill) = self
-                    .filtered_skills()
-                    .get(self.selected_skill_index)
-                    .cloned()
-                    .cloned()
-                else {
-                    return self.no_selection();
-                };
-                self.perform_targets(
-                    &format!("スキルの更新  {}", skill.name),
-                    &targets,
-                    |target| {
-                        let result = skill_update(&root, Some(&skill.name), &[target], false)?;
-                        let reasons = result
-                            .details
-                            .iter()
-                            .map(|detail| detail.reason.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        Ok(format!(
-                            "更新 {}件、スキップ {}件{}",
-                            result.updated_count,
-                            result.skipped_count,
-                            if reasons.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" ({reasons})")
-                            }
-                        ))
-                    },
-                );
-            }
-            ActiveTab::Plugins => {
-                let Some(plugin) = self
-                    .filtered_plugins()
-                    .get(self.selected_plugin_index)
-                    .cloned()
-                    .cloned()
-                else {
-                    return self.no_selection();
-                };
-                self.status_message = Some(match crate::core::plugin::plugin_update(&root, &plugin.id, &targets) {
+        if self.active_tab == ActiveTab::Plugins {
+            let Some(plugin) = self
+                .filtered_plugins()
+                .get(self.selected_plugin_index)
+                .cloned()
+                .cloned()
+            else {
+                return self.no_selection();
+            };
+            self.status_message = Some(match crate::core::plugin::plugin_update(&root, &plugin.id, &targets) {
                     Ok(result) => format!("Plugin {}: {}", plugin.id, result.message),
                     Err(error) => format!("プラグイン {} の更新に失敗しました。一部は反映済みの可能性があります。{error:#}", plugin.id),
                 });
-                self.refresh_after_action();
-            }
-            _ => {}
+            self.refresh_after_action();
         }
     }
 
-    fn delete_selected(&mut self) {
+    fn delete_plugin(&mut self) {
         let root = self.project_root.clone();
         let targets = self.targets.clone();
-        match self.active_tab {
-            ActiveTab::Skills => {
-                let Some(skill) = self
-                    .filtered_skills()
-                    .get(self.selected_skill_index)
-                    .cloned()
-                    .cloned()
-                else {
-                    return self.no_selection();
-                };
-                self.perform_targets(
-                    &format!("スキルの一括解除  {}", skill.name),
-                    &targets,
-                    |target| {
-                        skill_remove(&root, &skill.name, &[target])?;
-                        Ok("解除しました".into())
-                    },
-                );
-            }
-            ActiveTab::Plugins => {
-                let Some(plugin) = self
-                    .filtered_plugins()
-                    .get(self.selected_plugin_index)
-                    .cloned()
-                    .cloned()
-                else {
-                    return self.no_selection();
-                };
-                self.perform_targets(
-                    &format!("プラグインの一括解除  {}", plugin.id),
-                    &targets,
-                    |target| {
-                        plugin_remove(&root, &plugin.id, &[target])?;
-                        Ok("解除しました".into())
-                    },
-                );
-            }
-            _ => {}
+        if self.active_tab == ActiveTab::Plugins {
+            let Some(plugin) = self
+                .filtered_plugins()
+                .get(self.selected_plugin_index)
+                .cloned()
+                .cloned()
+            else {
+                return self.no_selection();
+            };
+            self.perform_targets(
+                &format!("プラグインの一括解除  {}", plugin.id),
+                &targets,
+                |target| {
+                    plugin_remove(&root, &plugin.id, &[target])?;
+                    Ok("解除しました".into())
+                },
+            );
         }
     }
 
@@ -844,7 +819,8 @@ impl App {
         self.status_message = None;
     }
 
-    fn leave_targets(&mut self) {
+    pub(super) fn leave_targets(&mut self) {
+        self.work.action = Action::Add;
         self.editing = false;
         self.changes.clear();
         self.target_index = 0;
@@ -911,7 +887,12 @@ impl App {
         }
     }
 
-    fn show(&mut self, panel: Overlay) {
+    pub(super) fn show(&mut self, panel: Overlay) {
+        if self.active_tab == ActiveTab::Skills
+            && matches!(panel, Overlay::Apply | Overlay::Remove | Overlay::Update)
+        {
+            self.prepare_skills(panel);
+        }
         self.overlay_scroll = 0;
         self.overlay = Some(panel);
     }
@@ -920,18 +901,40 @@ impl App {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if panel == Overlay::History && key.code == Char('z') && !ctrl && !alt {
+            self.local_menu(Overlay::Undo);
+            return;
+        }
+        if matches!(panel, Overlay::Save | Overlay::Sets) {
+            if let Err(e) = self.local_key(panel, key) {
+                self.status_message = Some(format!("失敗  {e:#}"));
+                self.show(Overlay::Result);
+            }
+            return;
+        }
         match (ctrl, alt, key.code) {
             (false, false, Char('y')) if panel.is_review() => {
                 self.overlay = None;
                 match panel {
+                    Overlay::Apply | Overlay::Remove | Overlay::Update
+                        if self.active_tab == ActiveTab::Skills =>
+                    {
+                        self.commit_skills()
+                    }
+                    Overlay::Overwrite | Overlay::DeleteSet | Overlay::Undo => {
+                        let outcome = if panel == Overlay::Undo {
+                            self.undo_latest()
+                        } else {
+                            self.write_set(panel == Overlay::DeleteSet)
+                        };
+                        if let Err(e) = outcome {
+                            self.status_message = Some(format!("失敗  {e:#}"));
+                        }
+                    }
                     Overlay::Apply => {
                         let targets = std::mem::take(&mut self.changes);
                         self.leave_targets();
-                        if self.marked.is_empty() {
-                            self.apply_changes(&targets);
-                        } else {
-                            self.distribute(&targets);
-                        }
+                        self.apply_changes(&targets);
                     }
                     Overlay::Discard => {
                         self.leave_targets();
@@ -945,8 +948,8 @@ impl App {
                         );
                         return;
                     }
-                    Overlay::Remove => self.delete_selected(),
-                    Overlay::Update => self.update_selected(),
+                    Overlay::Remove => self.delete_plugin(),
+                    Overlay::Update => self.update_plugin(),
                     Overlay::Repair => self.repair(),
                     _ => unreachable!(),
                 }
@@ -1096,6 +1099,7 @@ impl App {
             }
             return;
         }
+        let skills = self.active_tab == ActiveTab::Skills;
         let doctor = self.active_tab == ActiveTab::Doctor;
         let editable = matches!(self.active_tab, ActiveTab::Skills | ActiveTab::Plugins);
         match key.code {
@@ -1108,6 +1112,10 @@ impl App {
                     BackTab => (self.active_tab as usize + 3) % 4,
                     _ => (self.active_tab as usize + 1) % 4,
                 };
+                if let Err(e) = self.save_position() {
+                    self.status_message = Some(e.to_string());
+                    return;
+                }
                 self.switch(
                     [
                         ActiveTab::Skills,
@@ -1116,6 +1124,9 @@ impl App {
                         ActiveTab::Doctor,
                     ][idx],
                 );
+                if let Err(e) = self.restore_position() {
+                    self.status_message = Some(e.to_string());
+                }
             }
             Char('H' | 'S') => self.toggle_scope(),
             Char('/') => self.start_search(),
@@ -1138,7 +1149,35 @@ impl App {
             Char(' ' | 'a') if self.active_tab == ActiveTab::Skills && !self.expanded => {
                 self.mark_skills(key.code == Char('a'))
             }
-            Char('d' | 'u' | 'e') if !self.marked.is_empty() => {
+            Char('m') if skills => {
+                self.expanded = false;
+                self.work.matrix = !self.work.matrix;
+            }
+            Char('[') if skills && self.work.matrix => {
+                self.work.column = self.work.column.saturating_sub(1)
+            }
+            Char(']') if skills && self.work.matrix => {
+                self.work.column =
+                    (self.work.column + 1).min(self.destinations().len().saturating_sub(1))
+            }
+            Char('s') if skills => self.local_menu(if self.marked.is_empty() {
+                Overlay::Sets
+            } else {
+                Overlay::Save
+            }),
+            Char('l') if skills => self.local_menu(Overlay::Sets),
+            Char('h') if skills => self.local_menu(Overlay::History),
+            Char('z') if skills => self.local_menu(Overlay::Undo),
+            Char('d' | 'u') if !self.marked.is_empty() => {
+                self.expanded = false;
+                self.work.action = if key.code == Char('d') {
+                    Action::Remove
+                } else {
+                    Action::Update
+                };
+                self.begin_targets();
+            }
+            Char('e') if !self.marked.is_empty() => {
                 self.status_message =
                     Some("一括配布は → で配布先へ。個別編集は選択を外してください。".into());
             }
@@ -1311,6 +1350,7 @@ pub fn run_tui_tab(
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),
+            event::DisableMouseCapture,
             event::DisableBracketedPaste,
             LeaveAlternateScreen
         );
@@ -1324,6 +1364,7 @@ pub fn run_tui_tab(
             let _ = disable_raw_mode();
             let _ = execute!(
                 io::stdout(),
+                event::DisableMouseCapture,
                 event::DisableBracketedPaste,
                 LeaveAlternateScreen
             );
@@ -1331,12 +1372,20 @@ pub fn run_tui_tab(
     }
     let _cleanup = TerminalCleanup;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, event::EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        event::EnableMouseCapture,
+        event::EnableBracketedPaste
+    )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(project_root.to_path_buf(), targets.to_vec());
     app.switch(tab);
+    if let Err(error) = app.restore_position() {
+        app.status_message = Some(format!("表示の復元に失敗  {error}"));
+    }
 
     while app.running {
         terminal.draw(|f| crate::tui::ui::render(f, &mut app))?;
@@ -1345,6 +1394,7 @@ pub fn run_tui_tab(
             disable_raw_mode()?;
             execute!(
                 terminal.backend_mut(),
+                event::DisableMouseCapture,
                 event::DisableBracketedPaste,
                 LeaveAlternateScreen
             )?;
@@ -1360,6 +1410,7 @@ pub fn run_tui_tab(
             execute!(
                 terminal.backend_mut(),
                 EnterAlternateScreen,
+                event::EnableMouseCapture,
                 event::EnableBracketedPaste
             )?;
             terminal.hide_cursor()?;
@@ -1381,6 +1432,14 @@ pub fn run_tui_tab(
                     app.running = false;
                 }
             }
+            Event::Mouse(mouse) => app.handle_mouse(mouse),
+            Event::Paste(text) if app.overlay == Some(Overlay::Save) => {
+                app.work.name.extend(
+                    text.chars()
+                        .filter(|c| !c.is_control())
+                        .take(48usize.saturating_sub(app.work.name.chars().count())),
+                );
+            }
             Event::Paste(text) if app.search_mode => {
                 let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                 app.search_query.insert_str(app.cursor, &clean);
@@ -1394,10 +1453,10 @@ pub fn run_tui_tab(
     disable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
+        event::DisableMouseCapture,
         event::DisableBracketedPaste,
         LeaveAlternateScreen
     )?;
     terminal.show_cursor()?;
-
-    Ok(())
+    app.save_position()
 }

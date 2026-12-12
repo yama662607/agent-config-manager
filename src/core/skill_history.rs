@@ -1,4 +1,5 @@
 //! Machine-local copy baselines and scoped recovery. Catalogs never carry this state.
+pub mod tracked;
 use crate::core::placement::{
     copy_dir_recursive, create_dir_link, stable_link_target, SkillPlacementMode,
 };
@@ -692,41 +693,63 @@ pub fn deploy_skill(
         write_baseline(&scope, Some(&desired))?;
         return Ok(scope.destination);
     }
+    install_payload(
+        &scope,
+        source,
+        placement,
+        &desired,
+        current.as_ref(),
+        previous.as_ref(),
+        false,
+    )?;
+    Ok(scope.destination)
+}
+
+fn install_payload(
+    scope: &Scope,
+    source: &Path,
+    placement: SkillPlacementMode,
+    desired: &Tree,
+    current: Option<&Tree>,
+    previous: Option<&Tree>,
+    tracked: bool,
+) -> anyhow::Result<Option<String>> {
     fs::create_dir_all(scope.destination.parent().context("Missing skill parent")?)?;
     let staged = DisposableDirectory::new(scope.destination.parent().unwrap())?;
     let payload = staged.path().join("payload");
     if placement == SkillPlacementMode::Copy {
         copy_dir_recursive(source, &payload)?;
     } else {
-        create_dir_link(&stable_link_target(source, skill), &payload)?;
+        create_dir_link(&stable_link_target(source, &scope.skill), &payload)?;
     }
     let after = tree(&payload, false)?.context("Missing staged payload")?;
-    if placement == SkillPlacementMode::Copy && after != desired {
+    if placement == SkillPlacementMode::Copy && &after != desired {
         bail!("Skill source changed during preparation; retry the operation");
     }
-    if current
-        .as_ref()
-        .is_some_and(|v| v.get("").is_some_and(|e| e.kind != "link"))
+    let id = if (tracked && placement == SkillPlacementMode::Copy)
+        || current.is_some_and(|v| v.get("").is_some_and(|e| e.kind != "link"))
     {
-        save_backup(
-            &scope,
+        Some(save_backup(
+            scope,
             "deployment",
-            current.as_ref(),
+            current,
             Some(&after),
-            previous.as_ref(),
-        )?;
-    }
+            previous,
+        )?)
+    } else {
+        None
+    };
     commit_payload(
-        &scope,
+        scope,
         Some(&payload),
-        current.as_ref(),
+        current,
         if placement == SkillPlacementMode::Copy {
             Some(&after)
         } else {
             None
         },
     )?;
-    Ok(scope.destination)
+    Ok(id)
 }
 
 fn read_backup(scope: &Scope, id: &str) -> anyhow::Result<Backup> {

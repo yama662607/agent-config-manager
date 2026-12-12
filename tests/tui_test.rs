@@ -1019,3 +1019,254 @@ fn batch_preserves_late_files_and_reports_partial_failure() {
         .is_file());
     assert!(!fixture.project.join(".grok").exists());
 }
+
+fn mark_two(app: &mut App) {
+    ctrl(app, 'a');
+    press(app, ' ');
+    ctrl(app, 'n');
+    press(app, ' ');
+}
+
+fn confirm_batch(app: &mut App, action: char) {
+    press(app, action);
+    assert!(app.editing);
+    press(app, 'a');
+    enter(app);
+    press(app, 'y');
+    enter(app);
+}
+
+#[test]
+fn skill_batch_diff_update_removal_and_durable_undo() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let _env = IsolatedEnvironment::new(&fixture);
+    let targets = vec![TargetName::Claude, TargetName::Codex];
+    let mut app = batch_fixture(&fixture, targets.clone());
+    mark_two(&mut app);
+    enter(&mut app);
+    press(&mut app, 'a');
+    enter(&mut app);
+    press(&mut app, 'y');
+    enter(&mut app);
+    let copy = fixture.project.join(".codex/skills/alpha/SKILL.md");
+    let original = fs::read_to_string(&copy).unwrap();
+    for name in ["alpha", "beta"] {
+        write(
+            &fixture.catalog.join(format!("skills/{name}/SKILL.md")),
+            &format!("---\nname: {name}\ndescription: Test skill.\n---\nChanged {name}"),
+        );
+    }
+    app.refresh();
+    mark_two(&mut app);
+    press(&mut app, 'u');
+    press(&mut app, 'a');
+    enter(&mut app);
+    let review = screen(&mut app, 104, 38);
+    assert!(
+        review.contains("- alpha") && review.contains("+ Changed alpha"),
+        "{review}"
+    );
+    assert_eq!(fs::read_to_string(&copy).unwrap(), original);
+    press(&mut app, 'y');
+    enter(&mut app);
+    for provider in [".claude", ".codex"] {
+        for name in ["alpha", "beta"] {
+            let p = fixture
+                .project
+                .join(format!("{provider}/skills/{name}/SKILL.md"));
+            assert!(fs::read_to_string(p).unwrap().contains("Changed"));
+        }
+    }
+    mark_two(&mut app);
+    confirm_batch(&mut app, 'd');
+    assert!(!copy.exists());
+    let mut app = App::new(fixture.project.clone(), targets);
+    press(&mut app, 'h');
+    assert!(screen(&mut app, 100, 28).contains("解除"));
+    press(&mut app, 'z');
+    assert!(!copy.exists());
+    press(&mut app, 'y');
+    assert!(fs::read_to_string(&copy).unwrap().contains("Changed"));
+    enter(&mut app);
+    press(&mut app, 'z');
+    press(&mut app, 'y');
+    assert_eq!(fs::read_to_string(&copy).unwrap(), original);
+    enter(&mut app);
+    write(&copy, "manually changed");
+    press(&mut app, 'z');
+    press(&mut app, 'y');
+    assert!(app.status_message.as_ref().unwrap().contains("失敗"));
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "manually changed");
+    assert!(!fixture.project.join(".claude/skills/alpha").exists());
+}
+
+#[test]
+fn review_detects_edits_between_preview_and_commit() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let _env = IsolatedEnvironment::new(&fixture);
+    let mut app = batch_fixture(&fixture, vec![TargetName::Codex]);
+    enter(&mut app);
+    press(&mut app, ' ');
+    enter(&mut app);
+    press(&mut app, 'y');
+    enter(&mut app);
+    let copy = fixture.project.join(".codex/skills/alpha/SKILL.md");
+    let original = fs::read_to_string(&copy).unwrap();
+    let source = fixture.catalog.join("skills/alpha/SKILL.md");
+    write(&source, &format!("{original}\npreview"));
+    app.refresh();
+    press(&mut app, 'u');
+    write(&source, &format!("{original}\nlater"));
+    press(&mut app, 'y');
+    assert_eq!(fs::read_to_string(&copy).unwrap(), original);
+    enter(&mut app);
+    press(&mut app, 'd');
+    write(&copy, "later change");
+    press(&mut app, 'y');
+    assert_eq!(fs::read_to_string(&copy).unwrap(), "later change");
+}
+
+#[test]
+fn sets_description_and_matrix_position_survive_restart() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let _env = IsolatedEnvironment::new(&fixture);
+    let targets = vec![TargetName::Claude, TargetName::Codex];
+    let mut app = batch_fixture(&fixture, targets.clone());
+    mark_two(&mut app);
+    press(&mut app, 's');
+    for c in "開発用".chars() {
+        press(&mut app, c);
+    }
+    enter(&mut app);
+    press(&mut app, 'm');
+    press(&mut app, '/');
+    for c in "Test skill".chars() {
+        press(&mut app, c);
+    }
+    enter(&mut app);
+    assert_eq!(app.filtered_skills().len(), 3);
+    ctrl(&mut app, 'e');
+    app.save_position().unwrap();
+    let mut app = App::new(fixture.project.clone(), targets);
+    app.restore_position().unwrap();
+    assert_eq!(app.index(), 2);
+    assert_eq!(app.search_query, "Test skill");
+    let grid = screen(&mut app, 92, 18);
+    assert!(grid.contains("配布状況") && grid.contains("Claude Code") && grid.contains("Codex"));
+    assert!(!grid.contains("[x]"));
+    press(&mut app, ']');
+    assert!(screen(&mut app, 36, 12).contains("Codex"));
+    press(&mut app, 'l');
+    assert!(screen(&mut app, 90, 20).contains("開発用"));
+    enter(&mut app);
+    assert_eq!(screen(&mut app, 94, 20).matches("[x]").count(), 2);
+    press(&mut app, 'l');
+    press(&mut app, 'd');
+    press(&mut app, 'y');
+    enter(&mut app);
+    press(&mut app, 'l');
+    assert!(!screen(&mut app, 90, 20).contains("開発用"));
+    assert!(!fixture.project.join(".codex").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn home_link_and_registry_undo_preserve_payload_and_unknown_configuration() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let _env = IsolatedEnvironment::new(&fixture);
+    catalog_skill();
+    let config = fixture.home.join(".grok/config.toml");
+    write(&config, "# keep\nunrelated = 42\n");
+    let mut app = App::new(
+        fixture.home.clone(),
+        vec![TargetName::Claude, TargetName::Grok],
+    );
+    press(&mut app, ' ');
+    enter(&mut app);
+    press(&mut app, 'a');
+    enter(&mut app);
+    press(&mut app, 'y');
+    enter(&mut app);
+    let link = fixture.home.join(".claude/skills/alpha");
+    assert!(link.is_symlink());
+    let original = fs::read_link(&link).unwrap();
+    press(&mut app, 'd');
+    press(&mut app, 'y');
+    enter(&mut app);
+    assert!(!link.exists());
+    press(&mut app, 'z');
+    press(&mut app, 'y');
+    enter(&mut app);
+    assert_eq!(fs::read_link(&link).unwrap(), original);
+    press(&mut app, 'z');
+    press(&mut app, 'y');
+    assert!(!link.is_symlink());
+    assert!(fixture.catalog.join("skills/alpha/SKILL.md").exists());
+    assert_eq!(toml_file(&config)["unrelated"], 42);
+    assert!(toml_file(&config)["skills"].get("paths").is_none());
+}
+
+#[test]
+fn mouse_clicks_follow_layout_and_wheel_scrolls_details() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let _env = IsolatedEnvironment::new(&fixture);
+    let mut app = batch_fixture(&fixture, vec![TargetName::Claude, TargetName::Codex]);
+    let click = MouseEventKind::Down(MouseButton::Left);
+    let event = |column, row, kind| MouseEvent {
+        column,
+        row,
+        kind,
+        modifiers: KeyModifiers::NONE,
+    };
+    screen(&mut app, 96, 20);
+    app.handle_mouse(event(4, 5, click));
+    assert!(screen(&mut app, 96, 20).contains("1件選択中"));
+    app.handle_mouse(event(52, 7, click));
+    assert_eq!(app.changes, vec![TargetName::Codex]);
+    assert!(!fixture.project.join(".codex").exists());
+    ctrl(&mut app, 'g');
+    press(&mut app, 'y');
+    press(&mut app, 'i');
+    screen(&mut app, 60, 12);
+    app.handle_mouse(event(6, 6, MouseEventKind::ScrollDown));
+    assert_eq!(app.index(), 0);
+    assert!(app.preview_scroll > 0);
+}
+
+#[test]
+fn registry_review_and_undo_do_not_overwrite_later_changes() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let _env = IsolatedEnvironment::new(&fixture);
+    let mut app = batch_fixture(&fixture, vec![TargetName::Grok]);
+    let config = fixture.project.join(".grok/config.toml");
+    press(&mut app, 'a');
+    enter(&mut app);
+    press(&mut app, 'a');
+    enter(&mut app);
+    write(&config, "[skills]\ndisabled = ['other']\n");
+    press(&mut app, 'y');
+    assert!(app.status_message.as_ref().unwrap().contains("失敗"));
+    assert_eq!(toml_file(&config)["skills"]["disabled"][0], "other");
+    enter(&mut app);
+    enter(&mut app);
+    press(&mut app, 'a');
+    enter(&mut app);
+    press(&mut app, 'y');
+    assert!(!app.status_message.as_ref().unwrap().contains("失敗"));
+    enter(&mut app);
+    assert_eq!(
+        toml_file(&config)["skills"]["disabled"],
+        serde_json::json!([])
+    );
+    press(&mut app, 'z');
+    press(&mut app, 'y');
+    assert_eq!(toml_file(&config)["skills"]["disabled"][0], "other");
+    assert!(toml_file(&config)["skills"].get("paths").is_none());
+}

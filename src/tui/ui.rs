@@ -1,8 +1,12 @@
+#[path = "matrix.rs"]
+mod matrix;
 use super::app::{ActiveTab, App, Overlay};
 use super::view::Row;
 use crate::core::doctor::CheckStatus;
 use crate::core::operations::{redact_text, redact_value};
+use crate::core::skill_history::tracked::Action;
 use crate::paths::{get_agent_mcp_config_path, get_skill_path};
+use crossterm::event::KeyCode;
 use ratatui::{
     layout::{Constraint as C, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -80,7 +84,7 @@ fn scope(app: &App) -> String {
         format!("プロジェクト  {}", app.project_root.display())
     }
 }
-fn header(f: &mut Frame, app: &App, area: Rect) {
+fn header(f: &mut Frame, app: &mut App, area: Rect) {
     let [nav, context, search] =
         Layout::vertical([C::Length(1), C::Length(1), C::Length(1)]).areas(area);
     let mut tabs = vec![Span::styled(" ACM ", bold(BG).bg(MINT))];
@@ -99,6 +103,13 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
         } else {
             format!(" {} {} ", i + 1, tab_name(*tab))
         };
+        if !app.editing && !app.search_mode && app.pending_edit_targets.is_empty() {
+            let x = tabs.iter().map(|s| s.content.width() as u16).sum();
+            app.work.hits.keys.push((
+                Rect::new(x, nav.y, label.width() as u16, 1),
+                KeyCode::Char((b'1' + i as u8) as char),
+            ));
+        }
         tabs.push(Span::styled(
             label,
             if selected {
@@ -136,12 +147,13 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
                 format!(" 変更予定  {}件    まだ反映していません", app.changes.len())
             } else {
                 format!(
-                    " {}スキル  {}配布先  追加{}件",
+                    " {}スキル  {}配布先  {}{}件",
                     app.marked.len(),
                     app.changes.len(),
+                    app.work.action.label(),
                     app.changes
                         .iter()
-                        .map(|&t| app.additions(t).count())
+                        .map(|&t| app.candidates(t).count())
                         .sum::<usize>()
                 )
             })
@@ -151,6 +163,13 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
     let [query, filter] = Layout::horizontal([C::Min(1), C::Length(16)]).areas(search);
+    if !app.search_mode && app.pending_edit_targets.is_empty() {
+        app.work.hits.keys.extend([
+            (hint, KeyCode::Char('H')),
+            (query, KeyCode::Char('/')),
+            (filter, KeyCode::Char('f')),
+        ]);
+    }
     let mut text = app.search_query.as_str();
     let prefix = if app.search_mode { " 検索  " } else { " /  " };
     if app.search_mode {
@@ -162,7 +181,11 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
         }
         f.set_cursor_position((query.x + (prefix.width() + before.width()) as u16, query.y));
     } else if text.is_empty() {
-        text = "名前で検索";
+        text = if app.active_tab == ActiveTab::Skills {
+            "名前・説明で検索"
+        } else {
+            "名前で検索"
+        };
     }
     f.render_widget(
         Paragraph::new(format!("{prefix}{text}")).style(if app.search_mode {
@@ -295,15 +318,18 @@ fn list(f: &mut Frame, app: &mut App, area: Rect) {
         inner,
         state,
     );
+    app.work.hits.list = inner;
+    app.work.hits.offset = state.offset();
 }
 
 fn description(app: &App, row: Row) -> String {
     match row {
         Row::Skill(s) => app
-            .skill_editor_path(&s.name)
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|text| crate::catalog::store::parse_skill_frontmatter(&text).description)
+            .work
+            .descriptions
+            .get(&s.name)
             .filter(|d| !d.is_empty())
+            .cloned()
             .unwrap_or_else(|| "説明なし。i で内容を表示".into()),
         Row::Mcp(m) => m
             .plugin
@@ -318,10 +344,14 @@ fn description(app: &App, row: Row) -> String {
     }
 }
 
-fn destinations(f: &mut Frame, app: &App, single: Option<Row>, area: Rect) {
+fn destinations(f: &mut Frame, app: &App, single: Option<Row>, area: Rect) -> (Rect, usize) {
     let targets = app.destinations();
     let title = if single.is_none() {
-        "一括配布（追加のみ）"
+        match app.work.action {
+            Action::Add => "一括配布（追加のみ）",
+            Action::Update => "一括更新（コピーのみ）",
+            Action::Remove => "一括解除",
+        }
     } else if matches!(single, Some(Row::Mcp(_))) {
         "有効にする環境"
     } else {
@@ -345,7 +375,15 @@ fn destinations(f: &mut Frame, app: &App, single: Option<Row>, area: Rect) {
     f.render_widget(
         Paragraph::new(match single {
             Some(row) => format!(" {}", row.name()),
-            None => format!(" {}件選択中  配布済みは維持", app.marked.len()),
+            None => format!(
+                " {}件選択中  {}",
+                app.marked.len(),
+                match app.work.action {
+                    Action::Add => "配布済みは維持",
+                    Action::Remove => "選んだ配布先から削除",
+                    Action::Update => "更新があるコピーのみ",
+                }
+            ),
         })
         .style(bold(BLUE)),
         name,
@@ -380,13 +418,30 @@ fn destinations(f: &mut Frame, app: &App, single: Option<Row>, area: Rect) {
                     )
                 }
             } else {
-                let count = app.additions(target).count();
+                let count = app.candidates(target).count();
                 if count == 0 {
-                    ("    ", "配布済み".into(), DIM)
+                    (
+                        "    ",
+                        if app.work.action == Action::Add {
+                            "配布済み"
+                        } else {
+                            "対象なし"
+                        }
+                        .into(),
+                        DIM,
+                    )
                 } else if changed {
-                    ("[x] ", format!("追加{}件", count), MINT)
+                    (
+                        "[x] ",
+                        format!("{}{}件", app.work.action.label(), count),
+                        if app.work.action == Action::Remove {
+                            GOLD
+                        } else {
+                            MINT
+                        },
+                    )
                 } else {
-                    ("[ ] ", format!("未配布{}件", count), DIM)
+                    ("[ ] ", format!("対象{}件", count), DIM)
                 }
             };
             let space = options.width.saturating_sub(7) as usize;
@@ -424,6 +479,7 @@ fn destinations(f: &mut Frame, app: &App, single: Option<Row>, area: Rect) {
             about,
         );
     }
+    (options, state.offset())
 }
 fn details(app: &App, row: Row) -> Vec<Line<'static>> {
     let mut lines = vec![heading(redact_text(row.name()))];
@@ -528,7 +584,7 @@ fn guide(f: &mut Frame, app: &App, area: Rect) {
         } else {
             (
                 "↑↓ 配布先を選ぶ   Space 切替   a 全選択・解除",
-                "Enter 追加内容を確認   ← 一覧へ戻る   ? 操作方法",
+                "Enter 変更内容を確認   ← 一覧へ戻る   ? 操作方法",
             )
         }
     } else if app.editing {
@@ -584,9 +640,18 @@ fn popup(f: &mut Frame, app: &mut App, panel: Overlay) {
     let width = area.width.min(82);
 
     let mut lines = Vec::new();
+    let mut set_rows = vec![];
     let title = match panel {
         Overlay::Help => {
             lines.extend([
+                heading("スキルの管理"),
+                Line::from("m  配布状況の表と一覧を切替    [ / ]  表の列を移動"),
+                Line::from("Space で選択後、→ 追加  u 更新  d 解除。配布先を選び Enter。"),
+                Line::from(
+                    "s  選択をセットに保存    l  読込    h  履歴    z  直近の操作を取り消す",
+                ),
+                Line::from("一覧のチェック欄・配布先はクリックで切替。ホイールで移動。"),
+                Line::from("検索語と位置は自動保存。Esc で絞り込みを解除。"),
                 heading("スキルをまとめて追加する"),
                 Line::from("一覧で Space を押して選択。a で表示中のカタログ分を全選択・解除。"),
                 Line::from("検索を変えても選択は維持。→ で配布先へ。Space または a で選択。"),
@@ -626,32 +691,189 @@ fn popup(f: &mut Frame, app: &mut App, panel: Overlay) {
             );
             "操作結果"
         }
-        Overlay::Apply if !app.marked.is_empty() => {
-            lines.push(Line::from(scope(app)));
-            let count: usize = app.changes.iter().map(|&t| app.additions(t).count()).sum();
-            let skipped = app.marked.len() * app.changes.len() - count;
+        Overlay::Save | Overlay::Overwrite | Overlay::DeleteSet => {
             lines.push(heading(format!(
-                "{}スキル × {}配布先  追加{}件  配布済み{}件は維持",
-                app.marked.len(),
-                app.changes.len(),
-                count,
-                skipped
+                "セット名  {}{}",
+                app.work.name,
+                if panel == Overlay::Save { "▏" } else { "" }
             )));
-            for &target in &app.changes {
-                lines.push(Line::from(span(
-                    format!(
-                        "{}  {}件追加",
-                        app.target_label(target),
-                        app.additions(target).count()
-                    ),
-                    MINT,
-                )));
-                lines.extend(
-                    app.additions(target)
-                        .map(|skill| Line::from(format!("  + {}", skill.name))),
-                );
+            if panel == Overlay::Save {
+                lines.push(Line::from("名前を入力して Enter で保存します。"));
             }
-            "一括配布の確認"
+            if panel != Overlay::DeleteSet {
+                lines.extend(app.marked.iter().map(|n| Line::from(n.clone())));
+            }
+            match panel {
+                Overlay::Save => "配布セットの保存",
+                Overlay::Overwrite => "同名のセットを上書きしますか？",
+                _ => "セットを削除しますか？（配布先は変更しません）",
+            }
+        }
+        Overlay::Sets => {
+            if app.work.sets.is_empty() {
+                lines.push(Line::from(
+                    "一覧で Space でスキルを選び、s で保存できます。",
+                ));
+            }
+            let index = app.work.menu_index;
+            for (i, (name, items)) in app
+                .work
+                .sets
+                .iter()
+                .enumerate()
+                .skip(index.saturating_sub(2))
+            {
+                set_rows.push((lines.len(), i));
+                let text = format!(
+                    "{} {}  {}件",
+                    if i == index { "›" } else { " " },
+                    name,
+                    items.len()
+                );
+                lines.push(Line::from(span(
+                    fit(&text, (width - 3) as usize),
+                    if i == index { MINT } else { TEXT },
+                )));
+            }
+            if let Some((_, items)) = app.work.sets.iter().nth(index) {
+                lines.push(Line::from(""));
+                lines.push(Line::from(span(
+                    items.iter().cloned().collect::<Vec<_>>().join("、"),
+                    DIM,
+                )));
+            }
+            "配布セット"
+        }
+        Overlay::History | Overlay::Undo => {
+            lines.push(Line::from(scope(app)));
+            for group in app
+                .work
+                .log
+                .iter()
+                .filter(|g| panel == Overlay::History || !g.undone)
+                .take(if panel == Overlay::History { 100 } else { 1 })
+            {
+                lines.push(heading(format!(
+                    "{}  {}件 {}",
+                    group.time,
+                    group.items.len(),
+                    if group.undone { "取消済み" } else { "" }
+                )));
+                for (i, item) in group.items.iter().enumerate() {
+                    lines.push(Line::from(format!(
+                        "  {}  {}  {} {}",
+                        item.action.label(),
+                        item.name,
+                        item.target,
+                        if group.restored.contains(&i) {
+                            "取消済み"
+                        } else {
+                            ""
+                        }
+                    )));
+                }
+            }
+            if app.work.log.is_empty() {
+                lines.push(Line::from("この範囲の操作はまだありません。"));
+            }
+            if panel == Overlay::Undo {
+                "この操作を取り消しますか？"
+            } else {
+                "スキルの操作履歴  z で取り消しを確認"
+            }
+        }
+        Overlay::Apply | Overlay::Remove | Overlay::Update
+            if app.active_tab == ActiveTab::Skills =>
+        {
+            lines.push(Line::from(scope(app)));
+            let batch = !app.marked.is_empty();
+            let plans = &app.work.plans;
+            if batch {
+                let count = plans.len();
+                let skipped = app.marked.len() * app.changes.len() - count;
+                let info = if app.work.action == Action::Add {
+                    format!("配布済み{skipped}件は維持")
+                } else {
+                    format!("対象外{skipped}件")
+                };
+                lines.push(heading(format!(
+                    "{}スキル × {}配布先  {}{}件  {}",
+                    app.marked.len(),
+                    app.changes.len(),
+                    app.work.action.label(),
+                    count,
+                    info
+                )));
+            } else if let Some(row) = app.rows().get(app.index()) {
+                lines.push(heading(row.name()));
+            }
+            if plans.is_empty() {
+                lines.push(Line::from(
+                    "変更対象はありません。リンクは配布元を直接参照します。",
+                ));
+            }
+            let blocked = plans.iter().filter(|p| p.error.is_some()).count();
+            if blocked > 0 {
+                lines.push(Line::from(span(
+                    format!("実行不可 {blocked}件。実行できる項目だけを反映します。"),
+                    RED,
+                )));
+            }
+            let mut last = None;
+            for plan in plans {
+                if batch && last != Some(plan.target) {
+                    lines.push(heading(app.target_label(plan.target)));
+                    last = Some(plan.target);
+                }
+                let label = if batch {
+                    format!(
+                        "  {} {}",
+                        match plan.action {
+                            Action::Add => "+",
+                            Action::Update => "更新",
+                            Action::Remove => "解除",
+                        },
+                        plan.name
+                    )
+                } else {
+                    format!(
+                        " {}する   {}",
+                        plan.action.label(),
+                        app.target_label(plan.target)
+                    )
+                };
+                lines.push(Line::from(span(
+                    label,
+                    if plan.action == Action::Remove {
+                        GOLD
+                    } else {
+                        MINT
+                    },
+                )));
+                if let Some(error) = &plan.error {
+                    lines.push(Line::from(span(
+                        format!("実行不可  {}", redact_text(error)),
+                        RED,
+                    )));
+                }
+                for detail in &plan.detail {
+                    let color = match detail.chars().next() {
+                        Some('-') => RED,
+                        Some('+') => MINT,
+                        _ => TEXT,
+                    };
+                    lines.push(Line::from(span(detail.clone(), color)));
+                }
+            }
+            if batch {
+                match app.work.action {
+                    Action::Add => "一括配布の確認",
+                    Action::Remove => "一括解除の確認",
+                    Action::Update => "一括更新の差分",
+                }
+            } else {
+                "変更内容の確認"
+            }
         }
         Overlay::Discard => {
             lines.push(heading(format!(
@@ -686,27 +908,6 @@ fn popup(f: &mut Frame, app: &mut App, panel: Overlay) {
                                 span(format!(" {verb}   "), if off { GOLD } else { MINT }),
                                 span(app.target_label(t), TEXT),
                             ]));
-                            if let Row::Skill(s) = r {
-                                if off {
-                                    let path = get_skill_path(&app.project_root, t, &s.name);
-                                    let effect = if t.spec().uses_config_skill_registry {
-                                        "設定で無効化"
-                                    } else if path.is_symlink() {
-                                        "リンクを削除"
-                                    } else {
-                                        "フォルダごと削除"
-                                    };
-                                    let path = if t.spec().uses_config_skill_registry {
-                                        get_agent_mcp_config_path(&app.project_root, t)
-                                    } else {
-                                        path
-                                    };
-                                    lines.push(Line::from(span(
-                                        format!("  {effect}  {}", path.display()),
-                                        GOLD,
-                                    )));
-                                }
-                            }
                         }
                     }
                 }
@@ -717,7 +918,6 @@ fn popup(f: &mut Frame, app: &mut App, panel: Overlay) {
                                 "絞り込みで隠れた項目も含め、修復可能な問題を修復します。"
                             }
                             Overlay::Update => "選択した項目の更新を実行します。",
-                            Overlay::Remove if matches!(row,Some(Row::Skill(_))) => "全配布先で設定を無効にするか、スキルのリンクまたはフォルダを削除します。",
                             _ => "以下の配布先から一括解除します。",
                         },
                         GOLD,
@@ -750,12 +950,44 @@ fn popup(f: &mut Frame, app: &mut App, panel: Overlay) {
         &mut app.overlay_scroll,
         true,
     );
+    for (line, index) in set_rows {
+        if line < content.height.saturating_sub(2) as usize {
+            app.work.hits.sets.push((
+                Rect::new(rect.x + 1, rect.y + 1 + line as u16, rect.width - 2, 1),
+                index,
+            ));
+        }
+    }
+    app.work.hits.popup = rect;
     let text = match panel {
+        Overlay::Sets => " ↑↓ 選択   Enter 読込   d 削除   Esc 戻る",
+        Overlay::Save => " Enter 保存   Esc 戻る",
+        Overlay::History => " ↑↓ 移動   z 取り消し確認   Esc 戻る",
+        Overlay::Undo => " y 取り消す   Esc 戻る",
         Overlay::Discard => " y 破棄   Esc 選び直す",
         Overlay::Apply => " y 反映   Esc 選び直す",
         Overlay::Help | Overlay::Result => " Enter 閉じる   ↑↓ 移動",
         _ => " y 実行   n 中止",
     };
+    let mut x = hint.x;
+    for word in text.trim_start().split("   ") {
+        let key = match word.split_whitespace().next() {
+            Some("Enter") => Some(KeyCode::Enter),
+            Some("Esc") => Some(KeyCode::Esc),
+            Some("y") => Some(KeyCode::Char('y')),
+            Some("n") => Some(KeyCode::Char('n')),
+            Some("z") => Some(KeyCode::Char('z')),
+            Some("d") => Some(KeyCode::Char('d')),
+            _ => None,
+        };
+        if let Some(key) = key {
+            app.work
+                .hits
+                .keys
+                .push((Rect::new(x + 1, hint.y, word.width() as u16, 1), key));
+        }
+        x += word.width() as u16 + 3;
+    }
     f.render_widget(
         Paragraph::new(text).style(bold(BG).bg(if panel.is_review() { GOLD } else { MINT })),
         hint,
@@ -763,6 +995,7 @@ fn popup(f: &mut Frame, app: &mut App, panel: Overlay) {
 }
 
 pub fn render(f: &mut Frame, app: &mut App) {
+    app.work.hits = Default::default();
     let area = f.area();
     f.render_widget(Block::default().style(fg(TEXT).bg(BG)), area);
     if area.width < 32 || area.height < 9 {
@@ -777,14 +1010,65 @@ pub fn render(f: &mut Frame, app: &mut App) {
         return;
     }
     let message = app.status_message.is_some() || !app.pending_edit_targets.is_empty();
-    let [top, body, status, bottom] = Layout::vertical([
+    let [top, tools, body, status, bottom] = Layout::vertical([
         C::Length(3),
+        C::Length(u16::from(
+            area.height >= 12
+                && app.active_tab == ActiveTab::Skills
+                && !app.expanded
+                && !app.search_mode
+                && app.pending_edit_targets.is_empty(),
+        )),
         C::Min(4),
         C::Length(u16::from(message)),
         C::Length(2),
     ])
     .areas(area);
     header(f, app, top);
+    if tools.height > 0 {
+        let choices: &[(char, &str)] = if app.editing {
+            &[(' ', "選択"), ('\n', "確認"), ('\x1b', "戻る")]
+        } else if !app.marked.is_empty() {
+            &[
+                ('m', if app.work.matrix { "一覧" } else { "表" }),
+                ('s', "保存"),
+                ('\n', "追加"),
+                ('u', "更新"),
+                ('d', "解除"),
+                ('l', "読込"),
+                ('h', "履歴"),
+                ('z', "取消"),
+            ]
+        } else {
+            &[
+                ('m', if app.work.matrix { "一覧" } else { "表" }),
+                ('l', "セット"),
+                ('h', "履歴"),
+                ('z', "取消"),
+                ('u', "更新"),
+                ('d', "解除"),
+                ('i', "詳細"),
+            ]
+        };
+        let mut x = 0;
+        for &(key, label) in choices {
+            let (code, key) = match key {
+                '\n' => (KeyCode::Enter, "Enter".into()),
+                ' ' => (KeyCode::Char(' '), "Space".into()),
+                '\x1b' => (KeyCode::Esc, "Esc".into()),
+                _ => (KeyCode::Char(key), key.to_string()),
+            };
+            let text = format!(" {key} {label} ");
+            let w = text.width() as u16;
+            if x + w > tools.width {
+                break;
+            }
+            let button = Rect::new(x, tools.y, w, 1);
+            f.render_widget(Paragraph::new(text).style(fg(BLUE).bg(PANEL)), button);
+            app.work.hits.keys.push((button, code));
+            x += w + 1;
+        }
+    }
     app.page_size = body.height.saturating_sub(2).max(1) as usize;
     let wide = area.width >= 74;
     let (left, right) = if app.expanded || (!wide && app.editing) {
@@ -795,29 +1079,34 @@ pub fn render(f: &mut Frame, app: &mut App) {
     } else {
         (body, Rect::default())
     };
-    if left.width > 0 {
-        list(f, app, left);
-    }
-    if right.width > 0 {
-        if !app.marked.is_empty() && !app.expanded {
-            destinations(f, app, None, right);
-        } else if let Some(&row) = app.rows().get(app.index()) {
-            if app.expanded || app.active_tab == ActiveTab::Doctor {
-                let lines = details(app, row);
-                scroll_panel(
-                    f,
-                    right,
-                    "詳細".into(),
-                    lines,
-                    &mut app.preview_scroll,
-                    app.expanded,
-                );
-            } else {
-                destinations(f, app, Some(row), right);
+    if app.work.matrix && app.active_tab == ActiveTab::Skills && !app.editing && !app.expanded {
+        matrix::draw(f, app, body);
+    } else {
+        if left.width > 0 {
+            list(f, app, left);
+        }
+        if right.width > 0 {
+            if !app.marked.is_empty() && !app.expanded {
+                (app.work.hits.targets, app.work.hits.target_offset) =
+                    destinations(f, app, None, right);
+            } else if let Some(&row) = app.rows().get(app.index()) {
+                if app.expanded || app.active_tab == ActiveTab::Doctor {
+                    let lines = details(app, row);
+                    scroll_panel(
+                        f,
+                        right,
+                        "詳細".into(),
+                        lines,
+                        &mut app.preview_scroll,
+                        app.expanded,
+                    );
+                } else {
+                    (app.work.hits.targets, app.work.hits.target_offset) =
+                        destinations(f, app, Some(row), right);
+                }
             }
         }
     }
-
     if let Some(t) = app.pending_edit_targets.get(app.target_index) {
         f.render_widget(
             Paragraph::new(format!(" 編集先  {}", t.display_name())).style(bold(GOLD)),

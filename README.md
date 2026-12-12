@@ -224,6 +224,23 @@ Publication stages into `dist-public`, checks for secrets and personal absolute 
 
 Run `acm` inside a project or `acm -H` for your home configuration. The interactive interface is in Japanese. Check the scope at the top before making changes.
 
+### Managing skills
+
+| Task | Keys |
+| --- | --- |
+| Compare destinations | `m` toggles the matrix. Move across columns with `[` and `]`. A dash means absent. |
+| Find a skill | `/` matches all space-separated terms across the name and description. |
+| Manage a selection | Mark skills with Space. Choose → to add, `u` to update stale copies, or `d` to remove. Select destinations, press Enter to review and `y` to apply. |
+| Save and reuse a set | Press `s` with marks, type a name and press Enter. Press `l` to load a set into the selection or `d` inside the set list to delete a set. Sets contain skill names only. |
+| History and undo | Press `h` for history, `z` to review the latest outstanding operation and `y` to undo it. |
+| Mouse | Click rows, checkboxes, destinations and toolbar buttons. Use the wheel to navigate or scroll details and reviews. |
+
+Review shows removed and added lines before an update. Large diffs are abbreviated. Binary files and files over 64 KiB get file-level summaries. Links follow the source directly. Conflicting changes are reported per item.
+
+Undo covers successful TUI skill additions, removals and updates in the latest 100 operations per scope. Each batch is one operation. Undo preserves later edits and reports conflicts. CLI changes, editor saves, repairs, MCP and plugins are outside this history.
+
+Sets and per-scope, per-tab search text, filters, position and matrix preferences are stored locally in `~/.acm/tui.json`. Views are saved when switching scopes or tabs and on normal exit. Pending checkboxes are discarded. History is stored in `~/.acm/tui-history.json`.
+
 **Distribute multiple skills** by pressing Space on each catalog skill in the list. Press `a` to select or deselect all visible catalog skills. Marks survive filtering and searches and reset on tab or scope changes. Press →, then use Space to select destinations or `a` to select all eligible destinations. Enter reviews missing pairs by destination. Press `y` to add them or Esc to revise. Existing placements stay untouched. Grok is excluded if initial registration would also enable unselected skills.
 
 **To edit a single skill**, leave the list checkboxes empty.

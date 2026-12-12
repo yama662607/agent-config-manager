@@ -1,10 +1,9 @@
-//! Add-only distribution. Marks use catalog names, never filtered row offsets.
+//! Bulk selection. Marks use catalog names, never filtered row offsets.
 use super::app::App;
 use crate::adapters::grok::is_skill_path_registered;
-use crate::core::skill::skill_add;
-use crate::paths::{get_agent_mcp_config_path, get_catalog_skills_dir, get_skill_path};
+use crate::core::skill_history::tracked::Action;
+use crate::paths::{get_agent_mcp_config_path, get_catalog_skills_dir};
 use crate::types::{SkillStatus, TargetName};
-use std::collections::BTreeSet;
 
 impl App {
     pub(super) fn mark_skills(&mut self, all_visible: bool) {
@@ -31,14 +30,14 @@ impl App {
         }
     }
 
-    pub(super) fn additions(&self, target: TargetName) -> impl Iterator<Item = &SkillStatus> {
+    pub(super) fn candidates(&self, target: TargetName) -> impl Iterator<Item = &SkillStatus> {
         self.skills.iter().filter(move |skill| {
-            self.marked.contains(&skill.name) && !skill.targets.contains(&target)
+            self.marked.contains(&skill.name) && Self::eligible(skill, target, self.work.action)
         })
     }
 
     // Initial Grok registration exposes the entire catalog, including unmarked skills.
-    fn check_registry(&self, target: TargetName) -> anyhow::Result<()> {
+    pub(super) fn check_registry(&self, target: TargetName) -> anyhow::Result<()> {
         if !target.spec().uses_config_skill_registry {
             return Ok(());
         }
@@ -72,10 +71,14 @@ impl App {
             }
         }
         for &target in targets {
-            if self.additions(target).next().is_none() {
+            if self.candidates(target).next().is_none() {
                 continue;
             }
-            if let Err(error) = self.check_registry(target) {
+            if let Err(error) = if self.work.action == Action::Add {
+                self.check_registry(target)
+            } else {
+                Ok(())
+            } {
                 self.status_message = Some(format!("{}  {error}", self.target_label(target)));
             } else {
                 eligible.push(target);
@@ -83,7 +86,7 @@ impl App {
         }
         if eligible.is_empty() {
             self.status_message
-                .get_or_insert_with(|| "すべて配布済みです。".into());
+                .get_or_insert_with(|| "この操作の対象はありません。".into());
         } else if eligible.iter().all(|t| self.changes.contains(t)) {
             self.changes.retain(|t| !eligible.contains(t));
         } else {
@@ -93,54 +96,5 @@ impl App {
                 }
             }
         }
-    }
-
-    pub(super) fn distribute(&mut self, targets: &[TargetName]) {
-        let mut retry = BTreeSet::new();
-        let mut results = Vec::new();
-        let mut added = 0;
-        let mut failures = 0;
-        for &target in targets {
-            let label = self.target_label(target);
-            let registry = self.check_registry(target);
-            for skill in self.additions(target) {
-                let name = &skill.name;
-                let result = (|| {
-                    if let Err(error) = &registry {
-                        anyhow::bail!("{error}");
-                    }
-                    if !target.spec().uses_config_skill_registry {
-                        // Never replace a broken link or a placement created during review.
-                        match get_skill_path(&self.project_root, target, name).symlink_metadata() {
-                            Ok(_) => anyhow::bail!(
-                                "配布先に既存の項目があります。再読み込みしてください。"
-                            ),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
-                    skill_add(&self.project_root, name, &[target], None)
-                })();
-                match result {
-                    Ok(()) => {
-                        added += 1;
-                        results.push(format!("{label}  {name}  追加しました"));
-                    }
-                    Err(error) => {
-                        failures += 1;
-                        retry.insert(name.clone());
-                        results.push(format!("{label}  {name}  失敗 ({error:#})"));
-                    }
-                }
-            }
-        }
-        self.marked = retry;
-        let summary = if failures == 0 {
-            format!("一括配布  {added}件追加しました。")
-        } else {
-            format!("追加 {added}件  失敗 {failures}件。失敗したスキルの選択を残しました。")
-        };
-        self.status_message = Some(format!("{summary}; {}", results.join("; ")));
-        self.refresh_after_action();
     }
 }

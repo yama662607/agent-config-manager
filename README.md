@@ -222,7 +222,21 @@ Publication stages into `dist-public`, checks for secrets and personal absolute 
 
 ## Interactive use and development
 
-Run `acm` or `acm init` in a terminal for the Ratatui interface. Resource entry points select their tab. Use Tab/1–4 to change tabs, arrows or Ctrl+N/P to navigate, `/` to search, `H` for home/project scope, and `q` to quit. Automation should use explicit commands with `--json`; `init` rejects nonterminal input. Provider `mcp list` and `skill list` JSON retain the status envelope (`servers`/`skills`, `projectRoot`, `totalCount`, `enabledCount`); catalog lists return arrays.
+Run `acm` or `acm init` in a terminal. Resource entry points select their tab. Below 80 columns, use Enter to switch between list and detail. Automation should use explicit commands with `--json`. The `init` command rejects nonterminal input.
+
+| Task | Keys |
+| --- | --- |
+| Views and scope | Tab / Shift+Tab or 1–4, H switches between project and home |
+| Navigation | Ctrl+P/N, arrows or k/j, Ctrl+A/E for first/last, Alt+V / Ctrl+V for previous/next page |
+| Details | Enter toggles, Ctrl+F expands, Ctrl+B returns, J/K scroll |
+| Search | / or Ctrl+S/R, space-separated terms, Ctrl+S/R for next/previous match, Enter to apply, Ctrl+G to cancel |
+| Edit query | Ctrl+A/E for ends, Ctrl+B/F for characters, Alt+B/F for words, Ctrl+U/K to erase left/right, Ctrl+W to erase previous word |
+| Filters | f cycles All, Attention, Active, Inactive. Doctor toggles warnings and errors. Each tab remembers its query and filter. |
+| Results | ! for the full message, Ctrl+L to reload, ? for help, q to quit |
+
+Space reviews changes for all targets. If any target is active, the bulk action disables or removes the item. Choose a single target with left/right or Ctrl+B/F. The d key reviews removal of a skill or plugin. In Doctor, Space reviews repairs including hidden checks. Confirm with y or cancel with n, Esc or Ctrl+G. Individual target keys and u (update) act immediately. Press e to edit. For multiple MCP targets, choose with Ctrl+N/P and Enter.
+
+Provider `mcp list` and `skill list` JSON retain the status envelope (`servers`/`skills`, `projectRoot`, `totalCount`, `enabledCount`); catalog lists return arrays.
 
 Argument/runtime errors with `--json` produce one JSON document and a nonzero exit status. Multi-target mutations include per-target `results`, retain completed changes, and identify `retryTargets`; multi-resource operations can also identify `retryResources`. Inspect nested details when part of an operation succeeded. `--verbose` adds version, scope, targets, and catalog context to stderr while keeping stdout parseable. TUI actions report failures and partial success, and external-editor failures are surfaced.
 

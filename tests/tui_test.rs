@@ -234,6 +234,7 @@ fn tui_deletion_preserves_partial_results_and_reports_failure() {
     let blocked = fixture.project.join(".grok/config.toml");
     fs::write(&blocked, "invalid = [").unwrap();
     app.handle_key(make_key(KeyCode::Char('d')));
+    app.handle_key(make_key(KeyCode::Char('y')));
     let message = app.status_message.as_deref().unwrap();
     assert!(message.contains("claude: removed"), "{message}");
     assert!(message.contains("grok: failed"), "{message}");
@@ -300,7 +301,8 @@ fn tui_update_and_doctor_errors_replace_stale_success_messages() {
         .unwrap()
         .contains("Error during Update skill"));
     app.active_tab = ActiveTab::Doctor;
-    app.handle_key(make_key(KeyCode::Char('f')));
+    app.handle_key(make_key(KeyCode::Char(' ')));
+    app.handle_key(make_key(KeyCode::Char('y')));
     let message = app.status_message.as_deref().unwrap();
     assert!(message.contains("warnings/errors remain"), "{message}");
     assert!(app.doctor_report.as_ref().unwrap().has_errors);
@@ -458,6 +460,7 @@ fn tui_native_plugin_failure_never_claims_uninstalled() {
     app.active_tab = ActiveTab::Plugins;
     fixture.file("home/fail-provider", "fail");
     app.handle_key(make_key(KeyCode::Char('d')));
+    app.handle_key(make_key(KeyCode::Char('y')));
     let message = app.status_message.as_deref().unwrap();
     assert!(message.contains("codex: failed"), "{message}");
     assert!(!message.contains("codex: uninstalled"), "{message}");
@@ -577,7 +580,8 @@ fn tui_repair_filesystem_failure_is_visible() {
     let mut app = App::new(fixture.project.clone(), vec![TargetName::Codex]);
     app.active_tab = ActiveTab::Doctor;
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
-    app.handle_key(make_key(KeyCode::Char('f')));
+    app.handle_key(make_key(KeyCode::Char(' ')));
+    app.handle_key(make_key(KeyCode::Char('y')));
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     // Root can remove entries despite directory permissions; ordinary users exercise the failure.
     if fs::symlink_metadata(dir.join("dangling")).is_ok() {
@@ -680,4 +684,153 @@ fn tui_disabled_claude_recipe_can_be_edited_without_activation() {
             .unwrap()[0],
         "saved edit"
     );
+}
+
+fn screen(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| agent_config_manager::tui::ui::render(frame, app))
+        .unwrap();
+    terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+fn ctrl(app: &mut App, c: char) {
+    app.handle_key(make_ctrl_key(KeyCode::Char(c)));
+}
+fn press(app: &mut App, c: char) {
+    app.handle_key(make_key(KeyCode::Char(c)));
+}
+
+#[test]
+fn emacs_query_editor_handles_multibyte_input_and_tab_local_state() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let _env = IsolatedEnvironment::new(&fixture);
+    catalog_skill();
+    let mut app = App::new(fixture.project.clone(), vec![TargetName::Claude]);
+    ctrl(&mut app, 's');
+    for c in "a猫pha".chars() {
+        press(&mut app, c);
+    }
+    ctrl(&mut app, 'a');
+    ctrl(&mut app, 'f');
+    ctrl(&mut app, 'd');
+    press(&mut app, 'l');
+    assert_eq!(app.search_query, "alpha");
+    ctrl(&mut app, 'e');
+    press(&mut app, ' ');
+    press(&mut app, '語');
+    ctrl(&mut app, 'w');
+    ctrl(&mut app, 'b');
+    ctrl(&mut app, 'k');
+    assert_eq!(app.search_query, "alpha");
+    app.handle_key(make_key(KeyCode::Enter));
+    press(&mut app, 'f');
+    assert!(screen(&mut app, 80, 24).contains("No matches"));
+    press(&mut app, '2');
+    assert!(app.search_query.is_empty());
+    app.handle_key(make_key(KeyCode::BackTab));
+    assert_eq!(app.search_query, "alpha");
+    assert!(app.filtered_skills().is_empty());
+    press(&mut app, '/');
+    ctrl(&mut app, 'u');
+    assert_eq!(app.search_query, "");
+    ctrl(&mut app, 'g');
+    assert_eq!(app.search_query, "alpha");
+    ctrl(&mut app, 'g');
+    assert_eq!(app.filtered_skills().len(), 1);
+    assert!(app.running);
+    assert!(!fixture.project.join(".claude/skills/alpha").exists());
+}
+
+#[test]
+fn review_is_modal_cancellable_and_can_apply_to_only_one_target() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let _env = IsolatedEnvironment::new(&fixture);
+    catalog_skill();
+    let mut app = App::new(
+        fixture.project.clone(),
+        vec![TargetName::Claude, TargetName::Codex],
+    );
+    press(&mut app, ' ');
+    press(&mut app, 'H');
+    press(&mut app, 'x');
+    ctrl(&mut app, 'b');
+    assert!(screen(&mut app, 90, 20).contains("Enable  →  codex"));
+    assert!(!app.is_home_scope);
+    ctrl(&mut app, 'g');
+    let dest = fixture.project.join(".codex/skills/alpha");
+    assert!(!dest.exists());
+    press(&mut app, ' ');
+    ctrl(&mut app, 'f');
+    ctrl(&mut app, 'f');
+    press(&mut app, 'y');
+    assert!(dest.exists());
+    assert!(!fixture.project.join(".claude/skills/alpha").exists());
+    press(&mut app, 'd');
+    press(&mut app, 'n');
+    assert!(dest.exists());
+    press(&mut app, '!');
+    assert!(screen(&mut app, 80, 18).contains("Last result"));
+    ctrl(&mut app, 'g');
+    assert!(app.overlay.is_none());
+}
+
+#[test]
+fn doctor_supports_paging_filtering_and_narrow_layouts() {
+    use agent_config_manager::core::doctor::{CheckStatus, DiagnosticCheck, DiagnosticReport};
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let _env = IsolatedEnvironment::new(&fixture);
+    let mut app = App::new(fixture.project.clone(), vec![TargetName::Claude]);
+    app.active_tab = ActiveTab::Doctor;
+    app.doctor_report = Some(DiagnosticReport {
+        checks: (0..32)
+            .map(|i| DiagnosticCheck {
+                category: "Fixture".into(),
+                title: format!("Check {i}"),
+                status: if i == 31 {
+                    CheckStatus::Warning
+                } else {
+                    CheckStatus::Pass
+                },
+                detail: Some("日本語の説明 ".repeat(80)),
+                fix_applied: None,
+            })
+            .collect(),
+        ..Default::default()
+    });
+    for (w, h) in [(1, 1), (32, 9), (50, 14), (80, 24), (132, 38)] {
+        screen(&mut app, w, h);
+        press(&mut app, '?');
+        screen(&mut app, w, h);
+        ctrl(&mut app, 'g');
+    }
+    screen(&mut app, 50, 14);
+    ctrl(&mut app, 'v');
+    assert_eq!(app.index(), app.page_size);
+    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT));
+    assert_eq!(app.index(), 0);
+    ctrl(&mut app, 'e');
+    assert!(screen(&mut app, 50, 14).contains("Check 31"));
+    press(&mut app, 'f');
+    assert_eq!(app.rows().len(), 1);
+    ctrl(&mut app, 'f');
+    assert!(screen(&mut app, 50, 14).contains("Warning"));
+    press(&mut app, 'J');
+    screen(&mut app, 50, 14);
+    assert!(app.preview_scroll > 0);
+    ctrl(&mut app, 'b');
+    assert!(!app.expanded);
+    press(&mut app, ' ');
+    assert!(screen(&mut app, 80, 24).contains("even hidden ones"));
+    press(&mut app, 'n');
+    assert_eq!(app.rows().len(), 1);
 }

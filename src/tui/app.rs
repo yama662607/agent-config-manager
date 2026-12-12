@@ -1,8 +1,10 @@
+use super::view::{Filter, Row};
 use crate::adapters::{get_mcp_servers, ServerInfo};
 use crate::core::doctor::{run_doctor, CheckStatus, DiagnosticReport};
 use crate::core::mcp::{get_mcp_workspace_status, mcp_disable, mcp_enable};
 use crate::core::plugin::{get_plugin_workspace_status, plugin_install, plugin_remove};
-use crate::core::skill::{get_skill_workspace_status, skill_add, skill_remove, skill_update};
+use crate::core::skill::get_skill_workspace_status;
+use crate::core::skill_history::tracked::Action;
 use crate::paths::{
     get_agent_mcp_config_path, get_catalog_plugin_dir, get_catalog_skill_dir, get_skill_path,
     home_dir,
@@ -29,7 +31,52 @@ pub enum ActiveTab {
     Doctor,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    Help,
+    Result,
+    Apply,
+    Update,
+    Discard,
+    Remove,
+    Repair,
+    Save,
+    Sets,
+    Overwrite,
+    DeleteSet,
+    History,
+    Undo,
+}
+impl Overlay {
+    pub fn is_review(self) -> bool {
+        matches!(
+            self,
+            Self::Apply
+                | Self::Update
+                | Self::Discard
+                | Self::Remove
+                | Self::Repair
+                | Self::Overwrite
+                | Self::DeleteSet
+                | Self::Undo
+        )
+    }
+}
 pub struct App {
+    pub(super) work: super::workspace::Workspace,
+    pub filter: Filter,
+    pub overlay: Option<Overlay>,
+    pub overlay_scroll: u16,
+    pub target_index: usize,
+    pub expanded: bool,
+    pub editing: bool,
+    pub changes: Vec<TargetName>,
+    pub selected_check_index: usize,
+    pub check_list_state: ListState,
+    pub page_size: usize,
+    pub cursor: usize,
+    saved: [(String, Filter); 4],
+    before_search: (String, usize),
     pub initial_project_root: PathBuf,
     pub project_root: PathBuf,
     pub is_home_scope: bool,
@@ -38,6 +85,7 @@ pub struct App {
     pub running: bool,
 
     // Skills state
+    pub(super) marked: std::collections::BTreeSet<String>,
     pub skills: Vec<SkillStatus>,
     pub selected_skill_index: usize,
     pub skill_list_state: ListState,
@@ -82,12 +130,27 @@ impl App {
         plugin_list_state.select(Some(0));
 
         let mut app = Self {
+            work: Default::default(),
+            filter: Filter::All,
+            overlay: None,
+            overlay_scroll: 0,
+            target_index: 0,
+            expanded: false,
+            editing: false,
+            changes: Vec::new(),
+            selected_check_index: 0,
+            check_list_state: ListState::default(),
+            page_size: 10,
+            cursor: 0,
+            saved: Default::default(),
+            before_search: Default::default(),
             initial_project_root: project_root.clone(),
             project_root,
             is_home_scope: is_home,
             targets,
             active_tab: ActiveTab::Skills,
             running: true,
+            marked: Default::default(),
             skills: Vec::new(),
             selected_skill_index: 0,
             skill_list_state,
@@ -119,6 +182,22 @@ impl App {
                 errors.push(error.to_string());
             }
         }
+        self.work.descriptions = self
+            .skills
+            .iter()
+            .filter_map(|s| {
+                let data = std::fs::read_to_string(self.skill_editor_path(&s.name)?).ok()?;
+                Some((
+                    s.name.clone(),
+                    crate::catalog::store::parse_skill_frontmatter(&data).description,
+                ))
+            })
+            .collect();
+        self.marked.retain(|name| {
+            self.skills
+                .iter()
+                .any(|s| &s.name == name && s.source == "catalog")
+        });
         match get_mcp_workspace_status(&self.project_root, &self.targets) {
             Ok(status) => self.mcps = status.servers,
             Err(error) => {
@@ -148,183 +227,209 @@ impl App {
                 errors.join("; ")
             )));
         }
-        self.clamp_indices();
-    }
-
-    fn clamp_indices(&mut self) {
-        let skill_count = self.filtered_skills().len();
-        if skill_count == 0 {
-            self.selected_skill_index = 0;
-            self.skill_list_state.select(None);
-        } else {
-            if self.selected_skill_index >= skill_count {
-                self.selected_skill_index = skill_count - 1;
-            }
-            self.skill_list_state
-                .select(Some(self.selected_skill_index));
-        }
-
-        let mcp_count = self.filtered_mcps().len();
-        if mcp_count == 0 {
-            self.selected_mcp_index = 0;
-            self.mcp_list_state.select(None);
-        } else {
-            if self.selected_mcp_index >= mcp_count {
-                self.selected_mcp_index = mcp_count - 1;
-            }
-            self.mcp_list_state.select(Some(self.selected_mcp_index));
-        }
-
-        let plugin_count = self.filtered_plugins().len();
-        if plugin_count == 0 {
-            self.selected_plugin_index = 0;
-            self.plugin_list_state.select(None);
-        } else {
-            if self.selected_plugin_index >= plugin_count {
-                self.selected_plugin_index = plugin_count - 1;
-            }
-            self.plugin_list_state
-                .select(Some(self.selected_plugin_index));
-        }
+        self.select(self.index());
     }
 
     pub fn toggle_scope(&mut self) {
         if self.is_home_scope && crate::paths::is_home_scope(&self.initial_project_root) {
-            self.status_message = Some("Already in home scope; restart ACM from a project directory to manage project settings".into());
+            self.status_message =
+                Some("ホームから起動しています。プロジェクト内で acm を起動してください。".into());
             return;
         }
+        if let Err(e) = self.save_position() {
+            self.status_message = Some(e.to_string());
+            return;
+        }
+        self.search_query.clear();
+        self.filter = Filter::All;
+        self.saved = Default::default();
+        self.work.matrix = false;
+        self.work.column = 0;
+        self.marked.clear();
         self.is_home_scope = !self.is_home_scope;
         if self.is_home_scope {
             self.project_root = home_dir();
-            self.status_message = Some("Switched scope to Global (~/)".to_string());
+            self.status_message = Some("ホームの設定を表示中です。".to_string());
         } else {
             self.project_root = self.initial_project_root.clone();
             self.status_message = Some(format!(
-                "Switched scope to Project ({})",
+                "プロジェクトを表示中  {}",
                 self.project_root.display()
             ));
         }
         self.selected_skill_index = 0;
         self.selected_mcp_index = 0;
         self.selected_plugin_index = 0;
+        self.selected_check_index = 0;
+        self.doctor_report = None;
         self.preview_scroll = 0;
         self.refresh();
+        if let Err(e) = self.restore_position() {
+            self.status_message = Some(e.to_string());
+        }
     }
 
     pub fn filtered_skills(&self) -> Vec<&SkillStatus> {
-        if self.search_query.is_empty() {
-            self.skills.iter().collect()
-        } else {
-            let q = self.search_query.to_lowercase();
-            self.skills
-                .iter()
-                .filter(|s| s.name.to_lowercase().contains(&q))
-                .collect()
-        }
+        let q = self.search_query.to_lowercase();
+        self.skills
+            .iter()
+            .filter(|s| {
+                if !Row::Skill(s).matches(self.filter, "") {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                let name = s.name.to_lowercase();
+                let description = self
+                    .work
+                    .descriptions
+                    .get(&s.name)
+                    .map(|v| v.to_lowercase())
+                    .unwrap_or_default();
+                q.split_whitespace()
+                    .all(|word| name.contains(word) || description.contains(word))
+            })
+            .collect()
     }
-
     pub fn filtered_mcps(&self) -> Vec<&McpStatus> {
-        if self.search_query.is_empty() {
-            self.mcps.iter().collect()
-        } else {
-            let q = self.search_query.to_lowercase();
-            self.mcps
-                .iter()
-                .filter(|m| m.name.to_lowercase().contains(&q))
-                .collect()
-        }
+        let q = self.search_query.to_lowercase();
+        self.mcps
+            .iter()
+            .filter(|m| Row::Mcp(m).matches(self.filter, &q))
+            .collect()
+    }
+    pub fn filtered_plugins(&self) -> Vec<&PluginStatus> {
+        let q = self.search_query.to_lowercase();
+        self.plugins
+            .iter()
+            .filter(|p| Row::Plugin(p).matches(self.filter, &q))
+            .collect()
     }
 
-    pub fn filtered_plugins(&self) -> Vec<&PluginStatus> {
-        if self.search_query.is_empty() {
-            self.plugins.iter().collect()
-        } else {
-            let q = self.search_query.to_lowercase();
-            self.plugins
-                .iter()
-                .filter(|p| {
-                    p.name.to_lowercase().contains(&q)
-                        || p.description.to_lowercase().contains(&q)
-                        || p.skills.iter().any(|s| s.to_lowercase().contains(&q))
-                })
-                .collect()
-        }
+    pub(super) fn select(&mut self, index: usize) {
+        let count = self.rows().len();
+        let index = index.min(count.saturating_sub(1));
+        let (selected, state) = match self.active_tab {
+            ActiveTab::Skills => (&mut self.selected_skill_index, &mut self.skill_list_state),
+            ActiveTab::Mcp => (&mut self.selected_mcp_index, &mut self.mcp_list_state),
+            ActiveTab::Plugins => (&mut self.selected_plugin_index, &mut self.plugin_list_state),
+            ActiveTab::Doctor => (&mut self.selected_check_index, &mut self.check_list_state),
+        };
+        *selected = index;
+        state.select((count > 0).then_some(index));
+        self.preview_scroll = 0;
     }
 
     pub fn nav_down(&mut self) {
-        self.preview_scroll = 0;
-        match self.active_tab {
-            ActiveTab::Skills => {
-                let count = self.filtered_skills().len();
-                if count > 0 {
-                    self.selected_skill_index = (self.selected_skill_index + 1) % count;
-                    self.skill_list_state
-                        .select(Some(self.selected_skill_index));
-                }
-            }
-            ActiveTab::Mcp => {
-                let count = self.filtered_mcps().len();
-                if count > 0 {
-                    self.selected_mcp_index = (self.selected_mcp_index + 1) % count;
-                    self.mcp_list_state.select(Some(self.selected_mcp_index));
-                }
-            }
-            ActiveTab::Plugins => {
-                let count = self.filtered_plugins().len();
-                if count > 0 {
-                    self.selected_plugin_index = (self.selected_plugin_index + 1) % count;
-                    self.plugin_list_state
-                        .select(Some(self.selected_plugin_index));
-                }
-            }
-            ActiveTab::Doctor => {}
-        }
+        self.select((self.index() + 1) % self.rows().len().max(1));
+    }
+    pub fn nav_up(&mut self) {
+        self.select(
+            self.index()
+                .checked_sub(1)
+                .unwrap_or_else(|| self.rows().len().saturating_sub(1)),
+        );
     }
 
-    pub fn nav_up(&mut self) {
-        self.preview_scroll = 0;
-        match self.active_tab {
-            ActiveTab::Skills => {
-                let count = self.filtered_skills().len();
-                if count > 0 {
-                    self.selected_skill_index = if self.selected_skill_index == 0 {
-                        count - 1
-                    } else {
-                        self.selected_skill_index - 1
-                    };
-                    self.skill_list_state
-                        .select(Some(self.selected_skill_index));
-                }
+    fn switch(&mut self, tab: ActiveTab) {
+        self.saved[self.active_tab as usize] =
+            (std::mem::take(&mut self.search_query), self.filter);
+        if tab != ActiveTab::Skills {
+            self.marked.clear();
+        }
+        self.active_tab = tab;
+        (self.search_query, self.filter) = std::mem::take(&mut self.saved[tab as usize]);
+        self.expanded = false;
+        if tab == ActiveTab::Doctor {
+            self.refresh();
+        }
+        self.select(self.index());
+    }
+
+    fn start_search(&mut self) {
+        self.search_mode = true;
+        self.expanded = false;
+        self.before_search = (self.search_query.clone(), self.index());
+        self.cursor = self.search_query.len();
+    }
+
+    // Cursor offsets are UTF-8 byte boundaries. Column widths are computed by the view.
+    fn edit_query(&mut self, key: KeyEvent) {
+        use KeyCode::*;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let pos = self.cursor;
+        let text = &mut self.search_query;
+        let prev = text[..pos].char_indices().next_back().map_or(0, |(i, _)| i);
+        let next = text[pos..]
+            .chars()
+            .next()
+            .map_or(pos, |c| pos + c.len_utf8());
+        let mut changed = false;
+        match key.code {
+            Esc | Char('g') if ctrl || key.code == Esc => {
+                self.search_mode = false;
+                self.search_query = std::mem::take(&mut self.before_search.0);
+                self.select(self.before_search.1);
             }
-            ActiveTab::Mcp => {
-                let count = self.filtered_mcps().len();
-                if count > 0 {
-                    self.selected_mcp_index = if self.selected_mcp_index == 0 {
-                        count - 1
-                    } else {
-                        self.selected_mcp_index - 1
-                    };
-                    self.mcp_list_state.select(Some(self.selected_mcp_index));
-                }
+            Enter => self.search_mode = false,
+            Home | Char('a') if ctrl || key.code == Home => self.cursor = 0,
+            End | Char('e') if ctrl || key.code == End => self.cursor = text.len(),
+            Left | Char('b') if ctrl || key.code == Left => self.cursor = prev,
+            Right | Char('f') if ctrl || key.code == Right => self.cursor = next,
+            Char('b') if alt => {
+                self.cursor = text[..pos]
+                    .trim_end()
+                    .rfind(char::is_whitespace)
+                    .map_or(0, |i| i + text[i..].chars().next().unwrap().len_utf8())
             }
-            ActiveTab::Plugins => {
-                let count = self.filtered_plugins().len();
-                if count > 0 {
-                    self.selected_plugin_index = if self.selected_plugin_index == 0 {
-                        count - 1
-                    } else {
-                        self.selected_plugin_index - 1
-                    };
-                    self.plugin_list_state
-                        .select(Some(self.selected_plugin_index));
-                }
+            Char('f') if alt => {
+                let rest = text[pos..].trim_start();
+                self.cursor =
+                    text.len() - rest.len() + rest.find(char::is_whitespace).unwrap_or(rest.len());
             }
-            ActiveTab::Doctor => {}
+            Backspace | Char('h') if ctrl || key.code == Backspace => {
+                text.drain(prev..pos);
+                self.cursor = prev;
+                changed = prev != pos;
+            }
+            Delete | Char('d') if ctrl || key.code == Delete => {
+                text.drain(pos..next);
+                changed = pos != next;
+            }
+            Char('k') if ctrl => {
+                text.truncate(pos);
+                changed = true;
+            }
+            Char('u') if ctrl => {
+                text.drain(..pos);
+                self.cursor = 0;
+                changed = true;
+            }
+            Char('w') if ctrl => {
+                let start = text[..pos]
+                    .trim_end()
+                    .trim_end_matches(|c: char| !c.is_whitespace())
+                    .len();
+                text.drain(start..pos);
+                self.cursor = start;
+                changed = true;
+            }
+            Char(c) if !ctrl && !alt && !c.is_control() => {
+                text.insert(pos, c);
+                self.cursor += c.len_utf8();
+                changed = true;
+            }
+            _ => {}
+        }
+        if changed {
+            self.select(0);
         }
     }
 
     fn no_selection(&mut self) {
-        self.status_message = Some("No item selected; no changes made".into());
+        self.status_message = Some("選択できる項目がありません。".into());
     }
 
     fn perform_targets(
@@ -341,24 +446,25 @@ impl App {
                 && matches!(self.active_tab, ActiveTab::Skills | ActiveTab::Mcp)
                 && !providers.insert(target.provider())
             {
-                results.push(format!("{target}: shared project configuration; unchanged"));
+                results.push(format!("{target}: プロジェクトで共有済み"));
                 continue;
             }
+            let label = self.target_label(target);
             match operation(target) {
-                Ok(detail) => results.push(format!("{target}: {detail}")),
+                Ok(detail) => results.push(format!("{label}  {detail}")),
                 Err(error) => {
-                    results.push(format!("{target}: failed ({error:#})"));
-                    failed.push(target.to_string());
+                    results.push(format!("{label}  失敗 ({error:#})"));
+                    failed.push(label);
                 }
             }
         }
         self.status_message = Some(if results.is_empty() {
-            format!("{action}: no targets selected; no changes made")
+            format!("{action}  配布先がないため変更はありません。")
         } else if failed.is_empty() {
-            format!("{action}: {}", results.join("; "))
+            format!("{action}; {}", results.join("; "))
         } else {
             format!(
-                "Error during {action}: {}. Retry targets: {}",
+                "失敗した処理  {action}; {}; 再試行の対象  {}",
                 results.join("; "),
                 failed.join(",")
             )
@@ -366,7 +472,7 @@ impl App {
         self.refresh_after_action();
     }
 
-    fn refresh_after_action(&mut self) {
+    pub(super) fn refresh_after_action(&mut self) {
         // A refresh failure must not hide the action's failure or partial completion.
         let action_message = self.status_message.take();
         self.refresh();
@@ -377,43 +483,10 @@ impl App {
         .map(|message| crate::core::operations::redact_text(&message));
     }
 
-    pub fn toggle_single_target(&mut self, target: TargetName) {
-        if !self.targets.contains(&target) {
-            self.status_message = Some(format!(
-                "Target {target} is outside the configured targets; no changes made"
-            ));
-            return;
-        }
-        self.toggle_selected(&[target], true);
-    }
-
-    fn toggle_selected(&mut self, targets: &[TargetName], individual: bool) {
+    fn apply_changes(&mut self, targets: &[TargetName]) {
         let root = self.project_root.clone();
         match self.active_tab {
-            ActiveTab::Skills => {
-                let Some(skill) = self
-                    .filtered_skills()
-                    .get(self.selected_skill_index)
-                    .cloned()
-                    .cloned()
-                else {
-                    return self.no_selection();
-                };
-                self.perform_targets(&format!("Toggle skill {}", skill.name), targets, |target| {
-                    let disable = if individual {
-                        skill.targets.contains(&target)
-                    } else {
-                        skill.enabled
-                    };
-                    if disable {
-                        skill_remove(&root, &skill.name, &[target])?;
-                        Ok("disabled".into())
-                    } else {
-                        skill_add(&root, &skill.name, &[target], None)?;
-                        Ok("enabled".into())
-                    }
-                });
-            }
+            ActiveTab::Skills => unreachable!(),
             ActiveTab::Mcp => {
                 let Some(mcp) = self
                     .filtered_mcps()
@@ -427,32 +500,39 @@ impl App {
                     self.status_message = Some("This MCP is managed by a plugin; use the Plugins tab to change its installation".into());
                     return;
                 }
-                self.perform_targets(&format!("Toggle MCP {}", mcp.name), targets, |target| {
-                    let state = mcp
-                        .state
-                        .get(&target)
-                        .map(String::as_str)
-                        .unwrap_or("missing");
-                    let disable = if individual {
-                        !matches!(state, "missing" | "disabled")
-                    } else {
-                        mcp.enabled
-                    };
-                    if disable && state == "missing" {
-                        return Ok("not configured; unchanged".into());
-                    }
-                    if state == "missing" {
-                        crate::core::mcp::mcp_add(&root, &mcp.name, &[target], Some(&mcp.recipe))?;
-                    } else {
-                        let (key, _) = mcp_native_identity(&root, &mcp, target)?;
-                        if disable {
-                            mcp_disable(&root, &key, &[target])?;
+                self.perform_targets(
+                    &format!("MCPの設定を変更  {}", mcp.name),
+                    targets,
+                    |target| {
+                        let state = mcp
+                            .state
+                            .get(&target)
+                            .map(String::as_str)
+                            .unwrap_or("missing");
+                        let disable = !matches!(state, "missing" | "disabled");
+                        if state == "missing" {
+                            crate::core::mcp::mcp_add(
+                                &root,
+                                &mcp.name,
+                                &[target],
+                                Some(&mcp.recipe),
+                            )?;
                         } else {
-                            mcp_enable(&root, &key, &[target])?;
+                            let (key, _) = mcp_native_identity(&root, &mcp, target)?;
+                            if disable {
+                                mcp_disable(&root, &key, &[target])?;
+                            } else {
+                                mcp_enable(&root, &key, &[target])?;
+                            }
                         }
-                    }
-                    Ok(if disable { "disabled" } else { "enabled" }.into())
-                });
+                        Ok(if disable {
+                            "無効にしました"
+                        } else {
+                            "有効にしました"
+                        }
+                        .into())
+                    },
+                );
             }
             ActiveTab::Plugins => {
                 let Some(plugin) = self
@@ -463,20 +543,20 @@ impl App {
                 else {
                     return self.no_selection();
                 };
-                self.perform_targets(&format!("Toggle plugin {}", plugin.id), targets, |target| {
-                    let disable = if individual {
-                        plugin.targets.contains(&target)
-                    } else {
-                        plugin.enabled
-                    };
-                    if disable {
-                        plugin_remove(&root, &plugin.id, &[target])?;
-                        Ok("uninstalled".into())
-                    } else {
-                        plugin_install(&root, &plugin.id, &[target])?;
-                        Ok("installed".into())
-                    }
-                });
+                self.perform_targets(
+                    &format!("プラグインの配布先を変更  {}", plugin.id),
+                    targets,
+                    |target| {
+                        let disable = plugin.targets.contains(&target);
+                        if disable {
+                            plugin_remove(&root, &plugin.id, &[target])?;
+                            Ok("解除しました".into())
+                        } else {
+                            plugin_install(&root, &plugin.id, &[target])?;
+                            Ok("インストールしました".into())
+                        }
+                    },
+                );
             }
             ActiveTab::Doctor => {}
         }
@@ -534,21 +614,8 @@ impl App {
                     }
                     [target] => self.prepare_mcp_editor(*target),
                     _ => {
-                        let key_hints = self
-                            .targets
-                            .iter()
-                            .filter(|t| t.tui_key() != '\0')
-                            .map(|t| t.tui_key().to_string())
-                            .collect::<Vec<_>>()
-                            .join("/");
-                        self.status_message = Some(format!(
-                            "Edit MCP target: {}. Press {key_hints} to choose; Esc cancels",
-                            targets
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ));
+                        self.status_message = None;
+                        self.target_index = 0;
                         self.pending_edit_targets = targets;
                     }
                 }
@@ -639,103 +706,46 @@ impl App {
         self.refresh_after_action();
     }
 
-    fn update_selected(&mut self) {
+    fn update_plugin(&mut self) {
         let root = self.project_root.clone();
         let targets = self.targets.clone();
-        match self.active_tab {
-            ActiveTab::Skills => {
-                let Some(skill) = self
-                    .filtered_skills()
-                    .get(self.selected_skill_index)
-                    .cloned()
-                    .cloned()
-                else {
-                    return self.no_selection();
-                };
-                self.perform_targets(
-                    &format!("Update skill {}", skill.name),
-                    &targets,
-                    |target| {
-                        let result = skill_update(&root, Some(&skill.name), &[target], false)?;
-                        let reasons = result
-                            .details
-                            .iter()
-                            .map(|detail| detail.reason.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        Ok(format!(
-                            "updated {}, skipped {}{}",
-                            result.updated_count,
-                            result.skipped_count,
-                            if reasons.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" ({reasons})")
-                            }
-                        ))
-                    },
-                );
-            }
-            ActiveTab::Plugins => {
-                let Some(plugin) = self
-                    .filtered_plugins()
-                    .get(self.selected_plugin_index)
-                    .cloned()
-                    .cloned()
-                else {
-                    return self.no_selection();
-                };
-                self.status_message = Some(match crate::core::plugin::plugin_update(&root, &plugin.id, &targets) {
+        if self.active_tab == ActiveTab::Plugins {
+            let Some(plugin) = self
+                .filtered_plugins()
+                .get(self.selected_plugin_index)
+                .cloned()
+                .cloned()
+            else {
+                return self.no_selection();
+            };
+            self.status_message = Some(match crate::core::plugin::plugin_update(&root, &plugin.id, &targets) {
                     Ok(result) => format!("Plugin {}: {}", plugin.id, result.message),
-                    Err(error) => format!("Error updating plugin {}: {error:#}. Earlier source/provider changes may remain; inspect status before retrying", plugin.id),
+                    Err(error) => format!("プラグイン {} の更新に失敗しました。一部は反映済みの可能性があります。{error:#}", plugin.id),
                 });
-                self.refresh_after_action();
-            }
-            _ => {}
+            self.refresh_after_action();
         }
     }
 
-    fn delete_selected(&mut self) {
+    fn delete_plugin(&mut self) {
         let root = self.project_root.clone();
         let targets = self.targets.clone();
-        match self.active_tab {
-            ActiveTab::Skills => {
-                let Some(skill) = self
-                    .filtered_skills()
-                    .get(self.selected_skill_index)
-                    .cloned()
-                    .cloned()
-                else {
-                    return self.no_selection();
-                };
-                self.perform_targets(
-                    &format!("Remove skill {}", skill.name),
-                    &targets,
-                    |target| {
-                        skill_remove(&root, &skill.name, &[target])?;
-                        Ok("removed".into())
-                    },
-                );
-            }
-            ActiveTab::Plugins => {
-                let Some(plugin) = self
-                    .filtered_plugins()
-                    .get(self.selected_plugin_index)
-                    .cloned()
-                    .cloned()
-                else {
-                    return self.no_selection();
-                };
-                self.perform_targets(
-                    &format!("Remove plugin {}", plugin.id),
-                    &targets,
-                    |target| {
-                        plugin_remove(&root, &plugin.id, &[target])?;
-                        Ok("uninstalled".into())
-                    },
-                );
-            }
-            _ => {}
+        if self.active_tab == ActiveTab::Plugins {
+            let Some(plugin) = self
+                .filtered_plugins()
+                .get(self.selected_plugin_index)
+                .cloned()
+                .cloned()
+            else {
+                return self.no_selection();
+            };
+            self.perform_targets(
+                &format!("プラグインの一括解除  {}", plugin.id),
+                &targets,
+                |target| {
+                    plugin_remove(&root, &plugin.id, &[target])?;
+                    Ok("解除しました".into())
+                },
+            );
         }
     }
 
@@ -750,7 +760,7 @@ impl App {
                     })
                     .count();
                 self.status_message = Some(format!(
-                    "Repair completed: fixed {} issues; {} warnings/errors remain",
+                    "修復済み {}件; 残っている警告・エラー {}件",
                     report.fixed_count, remaining
                 ));
                 self.refresh_after_action();
@@ -758,149 +768,445 @@ impl App {
             }
             Err(error) => {
                 self.status_message = Some(format!(
-                    "Error repairing diagnostics: {error:#}. Earlier repairs may remain applied"
+                    "修復に失敗しました。一部は反映済みの可能性があります。{error:#}"
                 ));
                 self.refresh_after_action();
             }
         }
     }
 
-    pub fn handle_key(&mut self, key: KeyEvent) {
-        if key.kind != KeyEventKind::Press {
+    // Project skills and MCP settings are shared by profiles of the same provider.
+    pub fn destinations(&self) -> Vec<TargetName> {
+        let mut seen = std::collections::HashSet::new();
+        self.targets
+            .iter()
+            .copied()
+            .filter(|t| {
+                self.is_home_scope
+                    || self.active_tab == ActiveTab::Plugins
+                    || seen.insert(t.provider())
+            })
+            .collect()
+    }
+
+    pub fn target_label(&self, t: TargetName) -> String {
+        if !self.is_home_scope && self.active_tab != ActiveTab::Plugins {
+            t.provider().display_name().into()
+        } else {
+            t.display_name().into()
+        }
+    }
+
+    pub fn unavailable(&self, t: TargetName) -> bool {
+        self.active_tab == ActiveTab::Plugins
+            && !self.is_home_scope
+            && !t.spec().supports_project_plugins
+    }
+
+    fn begin_targets(&mut self) {
+        match self.rows().get(self.index()) {
+            None if self.marked.is_empty() => return self.no_selection(),
+            Some(Row::Mcp(m)) if m.plugin.is_some() => {
+                self.status_message =
+                    Some("プラグインが管理しています。3 でプラグインを開いてください。".into());
+                return;
+            }
+            _ => {}
+        }
+        self.target_index = 0;
+        self.editing = true;
+        self.preview_scroll = 0;
+        self.status_message = None;
+    }
+
+    pub(super) fn leave_targets(&mut self) {
+        self.work.action = Action::Add;
+        self.editing = false;
+        self.changes.clear();
+        self.target_index = 0;
+        self.preview_scroll = 0;
+    }
+
+    fn target_key(&mut self, key: KeyEvent) {
+        use KeyCode::*;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let targets = self.destinations();
+        let last = targets.len().saturating_sub(1);
+        match (ctrl, alt, key.code) {
+            (_, _, Up) | (false, false, Char('k')) | (true, _, Char('p')) => {
+                self.target_index = self.target_index.saturating_sub(1)
+            }
+            (_, _, Down) | (false, false, Char('j')) | (true, _, Char('n')) => {
+                self.target_index = (self.target_index + 1).min(last)
+            }
+            (_, _, Home) | (true, _, Char('a')) | (_, true, Char('<')) => self.target_index = 0,
+            (_, _, End) | (true, _, Char('e')) | (_, true, Char('>')) => self.target_index = last,
+            (true, _, Char('v')) | (_, _, PageDown) => {
+                self.target_index = (self.target_index + 5).min(last)
+            }
+            (_, true, Char('v')) | (_, _, PageUp) => {
+                self.target_index = self.target_index.saturating_sub(5)
+            }
+            (false, false, Char('a')) if !self.marked.is_empty() => {
+                self.mark_destinations(&targets)
+            }
+            (false, false, Char(' ')) => {
+                let Some(&t) = targets.get(self.target_index) else {
+                    return;
+                };
+                if !self.marked.is_empty() {
+                    return self.mark_destinations(&[t]);
+                }
+                if self.unavailable(t) {
+                    self.status_message = Some("この配布先はホームでのみ設定できます。".into());
+                    return;
+                }
+                self.status_message = None;
+                if let Some(pos) = self.changes.iter().position(|&v| v == t) {
+                    self.changes.remove(pos);
+                } else {
+                    self.changes.push(t);
+                }
+            }
+            (_, _, Enter) if !self.changes.is_empty() => self.show(Overlay::Apply),
+            (_, _, Enter) => {
+                self.status_message =
+                    Some("変更はありません。Space でチェックを切り替えます。".into())
+            }
+            (_, _, Esc | Left) | (true, _, Char('b' | 'g')) | (false, false, Char('q')) => {
+                if self.changes.is_empty() {
+                    self.leave_targets();
+                    self.status_message = None;
+                } else {
+                    self.show(Overlay::Discard);
+                }
+            }
+            (false, false, Char('?')) => self.show(Overlay::Help),
+            _ => {}
+        }
+    }
+
+    pub(super) fn show(&mut self, panel: Overlay) {
+        if self.active_tab == ActiveTab::Skills
+            && matches!(panel, Overlay::Apply | Overlay::Remove | Overlay::Update)
+        {
+            self.prepare_skills(panel);
+        }
+        self.overlay_scroll = 0;
+        self.overlay = Some(panel);
+    }
+
+    fn handle_overlay(&mut self, panel: Overlay, key: KeyEvent) {
+        use KeyCode::*;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if panel == Overlay::History && key.code == Char('z') && !ctrl && !alt {
+            self.local_menu(Overlay::Undo);
             return;
         }
+        if matches!(panel, Overlay::Save | Overlay::Sets) {
+            if let Err(e) = self.local_key(panel, key) {
+                self.status_message = Some(format!("失敗  {e:#}"));
+                self.show(Overlay::Result);
+            }
+            return;
+        }
+        match (ctrl, alt, key.code) {
+            (false, false, Char('y')) if panel.is_review() => {
+                self.overlay = None;
+                match panel {
+                    Overlay::Apply | Overlay::Remove | Overlay::Update
+                        if self.active_tab == ActiveTab::Skills =>
+                    {
+                        self.commit_skills()
+                    }
+                    Overlay::Overwrite | Overlay::DeleteSet | Overlay::Undo => {
+                        let outcome = if panel == Overlay::Undo {
+                            self.undo_latest()
+                        } else {
+                            self.write_set(panel == Overlay::DeleteSet)
+                        };
+                        if let Err(e) = outcome {
+                            self.status_message = Some(format!("失敗  {e:#}"));
+                        }
+                    }
+                    Overlay::Apply => {
+                        let targets = std::mem::take(&mut self.changes);
+                        self.leave_targets();
+                        self.apply_changes(&targets);
+                    }
+                    Overlay::Discard => {
+                        self.leave_targets();
+                        self.status_message = Some(
+                            if self.marked.is_empty() {
+                                "選択を取り消しました。設定は変わっていません。"
+                            } else {
+                                "配布先の選択だけを取り消しました。"
+                            }
+                            .into(),
+                        );
+                        return;
+                    }
+                    Overlay::Remove => self.delete_plugin(),
+                    Overlay::Update => self.update_plugin(),
+                    Overlay::Repair => self.repair(),
+                    _ => unreachable!(),
+                }
+                self.show(Overlay::Result);
+            }
+            (_, _, Down | Char('j' | 'J')) | (true, _, Char('n')) => {
+                self.overlay_scroll = self.overlay_scroll.saturating_add(1)
+            }
+            (_, _, Up | Char('k' | 'K')) | (true, _, Char('p')) => {
+                self.overlay_scroll = self.overlay_scroll.saturating_sub(1)
+            }
+            (_, _, PageDown) | (true, _, Char('v')) => {
+                self.overlay_scroll = self.overlay_scroll.saturating_add(5)
+            }
+            (_, _, PageUp) | (_, true, Char('v')) => {
+                self.overlay_scroll = self.overlay_scroll.saturating_sub(5)
+            }
+            (_, _, Home) | (true, _, Char('a')) => self.overlay_scroll = 0,
+            (_, _, End) | (true, _, Char('e')) => self.overlay_scroll = u16::MAX,
+            (_, _, Esc | Char('q' | '?' | 'n')) | (true, _, Char('g')) => self.overlay = None,
+            (_, _, Enter) if !panel.is_review() => self.overlay = None,
+            _ => {}
+        }
+    }
 
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        use KeyCode::*;
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if ctrl && key.code == Char('c') {
             self.running = false;
             return;
         }
-
+        if key.kind == KeyEventKind::Repeat
+            && !(ctrl && matches!(key.code, Char('n' | 'p')))
+            && !matches!(
+                key.code,
+                Up | Down | Left | Right | PageDown | PageUp | Char('j' | 'k' | 'J' | 'K')
+            )
+        {
+            return;
+        }
+        if let Some(panel) = self.overlay {
+            return self.handle_overlay(panel, key);
+        }
+        if self.editing {
+            return self.target_key(key);
+        }
+        let cancel = key.code == Esc || (ctrl && key.code == Char('g'));
         if !self.pending_edit_targets.is_empty() {
-            let target = match key.code {
-                KeyCode::Char(c) => TargetName::from_tui_key(c),
-                KeyCode::Esc => {
-                    self.pending_edit_targets.clear();
-                    self.status_message = Some("Editing cancelled; no changes made".into());
-                    return;
+            if cancel {
+                self.pending_edit_targets.clear();
+                self.status_message = Some("編集を取り消しました。".into());
+            } else if matches!(key.code, Up | Down) || (ctrl && matches!(key.code, Char('n' | 'p')))
+            {
+                let count = self.pending_edit_targets.len();
+                let forward = matches!(key.code, Down | Char('n'));
+                self.target_index =
+                    (self.target_index + if forward { 1 } else { count - 1 }) % count;
+            } else {
+                let target = match key.code {
+                    Enter => self.pending_edit_targets.get(self.target_index).copied(),
+                    Char(c) if !ctrl && !alt => TargetName::from_tui_key(c),
+                    _ => None,
+                };
+                if let Some(target) = target {
+                    if self.pending_edit_targets.contains(&target) {
+                        self.pending_edit_targets.clear();
+                        self.prepare_mcp_editor(target);
+                    } else {
+                        self.status_message = Some(format!("{target} has no selected MCP in the configured targets; choose another target or Esc"));
+                    }
                 }
-                _ => None,
-            };
-            if let Some(target) = target {
-                if self.pending_edit_targets.contains(&target) {
-                    self.pending_edit_targets.clear();
-                    self.prepare_mcp_editor(target);
+            }
+            return;
+        }
+        match (ctrl, alt, key.code) {
+            (true, _, Char('n' | 'p')) if self.expanded => {
+                self.preview_scroll = if key.code == Char('n') {
+                    self.preview_scroll.saturating_add(1)
                 } else {
-                    self.status_message = Some(format!("{target} has no selected MCP in the configured targets; choose another target or Esc"));
-                }
+                    self.preview_scroll.saturating_sub(1)
+                };
+                return;
             }
-            return;
-        }
-
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('n') => {
+            (_, _, Down) | (true, _, Char('n')) => return self.nav_down(),
+            (_, _, Up) | (true, _, Char('p')) => return self.nav_up(),
+            (true, _, Char('s' | 'r')) => {
+                if !self.search_mode {
+                    self.start_search();
+                } else if key.code == Char('s') {
                     self.nav_down();
-                    return;
-                }
-                KeyCode::Char('p') => {
+                } else {
                     self.nav_up();
-                    return;
                 }
-                _ => {}
+                return;
             }
+            (true, _, Char('v')) => return self.select(self.index() + self.page_size),
+            (_, true, Char('v')) => {
+                return self.select(self.index().saturating_sub(self.page_size))
+            }
+            _ => {}
         }
-
         if self.search_mode {
-            match key.code {
-                KeyCode::Esc | KeyCode::Enter => {
-                    self.search_mode = false;
-                }
-                KeyCode::Down => {
-                    self.nav_down();
-                }
-                KeyCode::Up => {
-                    self.nav_up();
-                }
-                KeyCode::Backspace => {
-                    self.search_query.pop();
-                    self.selected_skill_index = 0;
-                    self.selected_mcp_index = 0;
-                    self.selected_plugin_index = 0;
-                    self.preview_scroll = 0;
-                    self.clamp_indices();
-                }
-                KeyCode::Char(c) => {
-                    self.search_query.push(c);
-                    self.selected_skill_index = 0;
-                    self.selected_mcp_index = 0;
-                    self.selected_plugin_index = 0;
-                    self.preview_scroll = 0;
-                    self.clamp_indices();
-                }
-                _ => {}
-            }
-            return;
+            return self.edit_query(key);
         }
-
-        match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => {
+        if cancel {
+            if self.expanded {
+                self.expanded = false;
+                self.preview_scroll = 0;
+            } else if self.status_message.is_some() {
+                self.status_message = None;
+            } else if !self.search_query.is_empty() || self.filter != Filter::All {
+                self.search_query.clear();
+                self.filter = Filter::All;
+                self.select(0);
+            } else if !self.marked.is_empty() {
+                self.marked.clear();
+            } else if key.code == Esc {
                 self.running = false;
             }
-            KeyCode::Tab => {
-                self.active_tab = match self.active_tab {
-                    ActiveTab::Skills => ActiveTab::Mcp,
-                    ActiveTab::Mcp => ActiveTab::Plugins,
-                    ActiveTab::Plugins => ActiveTab::Doctor,
-                    ActiveTab::Doctor => ActiveTab::Skills,
-                };
-                if self.active_tab == ActiveTab::Doctor {
+            return;
+        }
+        if ctrl || alt {
+            match (ctrl, alt, key.code) {
+                (true, _, Char('a')) | (_, true, Char('<')) => self.select(0),
+                (true, _, Char('e')) | (_, true, Char('>')) => self.select(usize::MAX),
+                (true, _, Char('b')) => {
+                    self.expanded = false;
+                    self.preview_scroll = 0;
+                }
+                (true, _, Char('f')) if self.active_tab == ActiveTab::Doctor => {
+                    self.expanded = true
+                }
+                (true, _, Char('f')) => {
+                    self.expanded = false;
+                    self.begin_targets();
+                }
+                (true, _, Char('l')) => {
+                    self.status_message = None;
                     self.refresh();
                 }
+                _ => {}
+            }
+            return;
+        }
+        let skills = self.active_tab == ActiveTab::Skills;
+        let doctor = self.active_tab == ActiveTab::Doctor;
+        let editable = matches!(self.active_tab, ActiveTab::Skills | ActiveTab::Plugins);
+        match key.code {
+            Char('q') => self.running = false,
+            Char('?') => self.show(Overlay::Help),
+            Char('!') if self.status_message.is_some() => self.show(Overlay::Result),
+            Tab | BackTab | Char('1'..='4') => {
+                let idx = match key.code {
+                    Char(c) => c as usize - '1' as usize,
+                    BackTab => (self.active_tab as usize + 3) % 4,
+                    _ => (self.active_tab as usize + 1) % 4,
+                };
+                if let Err(e) = self.save_position() {
+                    self.status_message = Some(e.to_string());
+                    return;
+                }
+                self.switch(
+                    [
+                        ActiveTab::Skills,
+                        ActiveTab::Mcp,
+                        ActiveTab::Plugins,
+                        ActiveTab::Doctor,
+                    ][idx],
+                );
+                if let Err(e) = self.restore_position() {
+                    self.status_message = Some(e.to_string());
+                }
+            }
+            Char('H' | 'S') => self.toggle_scope(),
+            Char('/') => self.start_search(),
+            Char('f') => {
+                self.filter = self.filter.next(doctor);
+                self.select(0);
+            }
+            Char('j') => self.nav_down(),
+            Char('k') => self.nav_up(),
+            Home => self.select(0),
+            End => self.select(usize::MAX),
+            Left => {
+                self.expanded = false;
                 self.preview_scroll = 0;
             }
-            KeyCode::Char('1') => {
-                self.active_tab = ActiveTab::Skills;
+            Right | Enter if doctor => {
+                self.expanded = !self.expanded;
                 self.preview_scroll = 0;
             }
-            KeyCode::Char('2') => {
-                self.active_tab = ActiveTab::Mcp;
+            Char(' ' | 'a') if self.active_tab == ActiveTab::Skills && !self.expanded => {
+                self.mark_skills(key.code == Char('a'))
+            }
+            Char('m') if skills => {
+                self.expanded = false;
+                self.work.matrix = !self.work.matrix;
+            }
+            Char('[') if skills && self.work.matrix => {
+                self.work.column = self.work.column.saturating_sub(1)
+            }
+            Char(']') if skills && self.work.matrix => {
+                self.work.column =
+                    (self.work.column + 1).min(self.destinations().len().saturating_sub(1))
+            }
+            Char('s') if skills => self.local_menu(if self.marked.is_empty() {
+                Overlay::Sets
+            } else {
+                Overlay::Save
+            }),
+            Char('l') if skills => self.local_menu(Overlay::Sets),
+            Char('h') if skills => self.local_menu(Overlay::History),
+            Char('z') if skills => self.local_menu(Overlay::Undo),
+            Char('d' | 'u') if !self.marked.is_empty() => {
+                self.expanded = false;
+                self.work.action = if key.code == Char('d') {
+                    Action::Remove
+                } else {
+                    Action::Update
+                };
+                self.begin_targets();
+            }
+            Char('e') if !self.marked.is_empty() => {
+                self.status_message =
+                    Some("一括配布は → で配布先へ。個別編集は選択を外してください。".into());
+            }
+            Right | Enter | Char(' ') if !doctor => {
+                self.expanded = false;
+                self.begin_targets();
+            }
+            Char('i') => {
+                self.expanded = !self.expanded;
                 self.preview_scroll = 0;
             }
-            KeyCode::Char('3') => {
-                self.active_tab = ActiveTab::Plugins;
-                self.preview_scroll = 0;
+            PageDown | Char('J') => {
+                self.expanded = true;
+                self.preview_scroll = self.preview_scroll.saturating_add(5)
             }
-            KeyCode::Char('4') => {
-                self.active_tab = ActiveTab::Doctor;
-                self.refresh();
-                self.preview_scroll = 0;
+            PageUp | Char('K') => self.preview_scroll = self.preview_scroll.saturating_sub(5),
+            Char(' ') if doctor => self.show(Overlay::Repair),
+            Char('d' | 'u') if editable => {
+                if self.rows().get(self.index()).is_none() {
+                    self.no_selection();
+                } else {
+                    self.show(if key.code == Char('d') {
+                        Overlay::Remove
+                    } else {
+                        Overlay::Update
+                    });
+                }
             }
-            KeyCode::Char('H') | KeyCode::Char('S') => {
-                self.toggle_scope();
-            }
-            KeyCode::Char('/') => {
-                self.search_mode = true;
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.nav_down();
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.nav_up();
-            }
-            KeyCode::PageDown | KeyCode::Char('J') => {
-                self.preview_scroll = self.preview_scroll.saturating_add(5);
-            }
-            KeyCode::PageUp | KeyCode::Char('K') => {
-                self.preview_scroll = self.preview_scroll.saturating_sub(5);
-            }
-            KeyCode::Char(' ') => self.toggle_selected(&self.targets.clone(), false),
-            KeyCode::Char(c) if TargetName::from_tui_key(c).is_some() => {
-                self.toggle_single_target(TargetName::from_tui_key(c).unwrap())
-            }
-            KeyCode::Char('e') => self.edit_selected(),
-            KeyCode::Char('u') => self.update_selected(),
-            KeyCode::Char('f') if self.active_tab == ActiveTab::Doctor => self.repair(),
-            KeyCode::Char('d') => self.delete_selected(),
+            Char('e') if !doctor => self.edit_selected(),
             _ => {}
         }
     }
@@ -1042,7 +1348,12 @@ pub fn run_tui_tab(
     let default_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        let _ = execute!(
+            io::stdout(),
+            event::DisableMouseCapture,
+            event::DisableBracketedPaste,
+            LeaveAlternateScreen
+        );
         default_panic(info);
     }));
 
@@ -1051,25 +1362,42 @@ pub fn run_tui_tab(
     impl Drop for TerminalCleanup {
         fn drop(&mut self) {
             let _ = disable_raw_mode();
-            let _ = execute!(io::stdout(), LeaveAlternateScreen);
+            let _ = execute!(
+                io::stdout(),
+                event::DisableMouseCapture,
+                event::DisableBracketedPaste,
+                LeaveAlternateScreen
+            );
         }
     }
     let _cleanup = TerminalCleanup;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        event::EnableMouseCapture,
+        event::EnableBracketedPaste
+    )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(project_root.to_path_buf(), targets.to_vec());
-    app.active_tab = tab;
-    app.refresh();
+    app.switch(tab);
+    if let Err(error) = app.restore_position() {
+        app.status_message = Some(format!("表示の復元に失敗  {error}"));
+    }
 
     while app.running {
         terminal.draw(|f| crate::tui::ui::render(f, &mut app))?;
 
         if let Some(file_to_edit) = app.pending_editor_file.take() {
             disable_raw_mode()?;
-            execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+            execute!(
+                terminal.backend_mut(),
+                event::DisableMouseCapture,
+                event::DisableBracketedPaste,
+                LeaveAlternateScreen
+            )?;
             terminal.show_cursor()?;
 
             let editor_env = std::env::var("VISUAL")
@@ -1079,23 +1407,56 @@ pub fn run_tui_tab(
             let editor_result = run_external_editor(&editor_env, &file_to_edit);
 
             enable_raw_mode()?;
-            execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+            execute!(
+                terminal.backend_mut(),
+                EnterAlternateScreen,
+                event::EnableMouseCapture,
+                event::EnableBracketedPaste
+            )?;
             terminal.hide_cursor()?;
             terminal.clear()?;
 
             app.complete_editor(&file_to_edit, editor_result);
+            continue;
         }
 
-        if event::poll(std::time::Duration::from_millis(50))? {
-            if let Event::Key(key) = event::read()? {
-                app.handle_key(key);
+        match event::read()? {
+            Event::Key(key) => {
+                let size = terminal.size()?;
+                if size.width >= 32 && size.height >= 9 {
+                    app.handle_key(key);
+                } else if key.code == KeyCode::Char('q')
+                    || (key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('c'))
+                {
+                    app.running = false;
+                }
             }
+            Event::Mouse(mouse) => app.handle_mouse(mouse),
+            Event::Paste(text) if app.overlay == Some(Overlay::Save) => {
+                app.work.name.extend(
+                    text.chars()
+                        .filter(|c| !c.is_control())
+                        .take(48usize.saturating_sub(app.work.name.chars().count())),
+                );
+            }
+            Event::Paste(text) if app.search_mode => {
+                let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                app.search_query.insert_str(app.cursor, &clean);
+                app.cursor += clean.len();
+                app.select(0);
+            }
+            _ => {}
         }
     }
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        event::DisableMouseCapture,
+        event::DisableBracketedPaste,
+        LeaveAlternateScreen
+    )?;
     terminal.show_cursor()?;
-
-    Ok(())
+    app.save_position()
 }

@@ -222,7 +222,48 @@ Publication stages into `dist-public`, checks for secrets and personal absolute 
 
 ## Interactive use and development
 
-Run `acm` or `acm init` in a terminal for the Ratatui interface. Resource entry points select their tab. Use Tab/1–4 to change tabs, arrows or Ctrl+N/P to navigate, `/` to search, `H` for home/project scope, and `q` to quit. Automation should use explicit commands with `--json`; `init` rejects nonterminal input. Provider `mcp list` and `skill list` JSON retain the status envelope (`servers`/`skills`, `projectRoot`, `totalCount`, `enabledCount`); catalog lists return arrays.
+Run `acm` inside a project or `acm -H` for your home configuration. The interactive interface is in Japanese. Check the scope at the top before making changes.
+
+### Managing skills
+
+| Task | Keys |
+| --- | --- |
+| Compare destinations | `m` toggles the matrix. Move across columns with `[` and `]`. A dash means absent. |
+| Find a skill | `/` matches all space-separated terms across the name and description. |
+| Manage a selection | Mark skills with Space. Choose → to add, `u` to update stale copies, or `d` to remove. Select destinations, press Enter to review and `y` to apply. |
+| Save and reuse a set | Press `s` with marks, type a name and press Enter. Press `l` to load a set into the selection or `d` inside the set list to delete a set. Sets contain skill names only. |
+| History and undo | Press `h` for history, `z` to review the latest outstanding operation and `y` to undo it. |
+| Mouse | Click rows, checkboxes, destinations and toolbar buttons. Use the wheel to navigate or scroll details and reviews. |
+
+Review shows removed and added lines before an update. Large diffs are abbreviated. Binary files and files over 64 KiB get file-level summaries. Links follow the source directly. Conflicting changes are reported per item.
+
+Undo covers successful TUI skill additions, removals and updates in the latest 100 operations per scope. Each batch is one operation. Undo preserves later edits and reports conflicts. CLI changes, editor saves, repairs, MCP and plugins are outside this history.
+
+Sets and per-scope, per-tab search text, filters, position and matrix preferences are stored locally in `~/.acm/tui.json`. Views are saved when switching scopes or tabs and on normal exit. Pending checkboxes are discarded. History is stored in `~/.acm/tui-history.json`.
+
+**Distribute multiple skills** by pressing Space on each catalog skill in the list. Press `a` to select or deselect all visible catalog skills. Marks survive filtering and searches and reset on tab or scope changes. Press →, then use Space to select destinations or `a` to select all eligible destinations. Enter reviews missing pairs by destination. Press `y` to add them or Esc to revise. Existing placements stay untouched. Grok is excluded if initial registration would also enable unselected skills.
+
+**To edit a single skill**, leave the list checkboxes empty.
+
+1. Press `/`, type part of a skill name and press Enter. Choose a match with ↑↓.
+2. Press → to open destinations. On narrow screens this replaces the list.
+3. Choose a destination with ↑↓. Space toggles its checkbox. Repeat for other destinations.
+4. Press Enter to review changes. Esc returns to the checkboxes. Press `y` to apply and Enter to close the result.
+
+Unchecking a skill can delete the destination directory. Profiles sharing project skill or MCP settings appear as one destination.
+
+| Task | Keys |
+| --- | --- |
+| Move | ↑↓→← or Ctrl+P/N/F/B, Ctrl+A/E for first/last, Alt+V / Ctrl+V for previous/next page |
+| Views and scope | Tab / Shift+Tab or 1–4, H switches between project and home when launched from a project |
+| Search and filter | / or Ctrl+S/R, Ctrl+S/R for next/previous match, f cycles filters. Queries and filters persist per tab. |
+| Edit query | Ctrl+B/F for characters, Alt+B/F for words, Ctrl+U/K to erase left/right, Ctrl+W to erase the previous word |
+| Inspect | i for details, Ctrl+N/P to scroll down/up one line, J/K for five lines, ! for the result, Ctrl+L to reload |
+| Back, help and exit | Esc or Ctrl+G to go back, ? for help, q in the list to quit |
+
+For skills and plugins, u reviews updates and d reviews bulk removal. Space in diagnostics reviews repairs including hidden checks. Press e to edit externally. Saving applies edits. Use explicit commands and `--json` for automation.
+
+Provider `mcp list` and `skill list` JSON retain the status envelope (`servers`/`skills`, `projectRoot`, `totalCount`, `enabledCount`); catalog lists return arrays.
 
 Argument/runtime errors with `--json` produce one JSON document and a nonzero exit status. Multi-target mutations include per-target `results`, retain completed changes, and identify `retryTargets`; multi-resource operations can also identify `retryResources`. Inspect nested details when part of an operation succeeded. `--verbose` adds version, scope, targets, and catalog context to stderr while keeping stdout parseable. TUI actions report failures and partial success, and external-editor failures are surfaced.
 

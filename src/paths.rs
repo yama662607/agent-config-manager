@@ -166,13 +166,17 @@ pub fn get_catalog_plugin_dir(id: &str) -> PathBuf {
     get_catalog_plugins_dir().join(id)
 }
 
-/// The configured native home, normalized before provider commands change directory.
-pub fn provider_home_override(target: TargetName) -> Option<PathBuf> {
-    let variable = match target {
-        TargetName::Claude => "CLAUDE_CONFIG_DIR",
-        TargetName::Codex => "CODEX_HOME",
-        _ => return None,
-    };
+pub(crate) fn provider_home_env(target: TargetName) -> Option<&'static str> {
+    match target.provider() {
+        TargetName::Claude => Some("CLAUDE_CONFIG_DIR"),
+        TargetName::Codex => Some("CODEX_HOME"),
+        _ => None,
+    }
+}
+
+/// Read the inherited native home before provider commands change directory.
+pub(crate) fn provider_home_from_env(target: TargetName) -> Option<PathBuf> {
+    let variable = provider_home_env(target)?;
     let value = std::env::var_os(variable).filter(|value| !value.is_empty())?;
     let path = PathBuf::from(value);
     Some(if path.is_absolute() {
@@ -180,6 +184,14 @@ pub fn provider_home_override(target: TargetName) -> Option<PathBuf> {
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     })
+}
+
+/// The native home override accepted for a built-in target by the registry.
+pub fn provider_home_override(target: TargetName) -> Option<PathBuf> {
+    crate::targets::global_registry()
+        .ok()?
+        .builtin_home_override(target)
+        .map(Path::to_path_buf)
 }
 
 /// Resolve a provider-owned path under its home directory, respecting native overrides.

@@ -21,7 +21,7 @@ acm --version
 npm install -g @yama662607/agent-config-manager
 ```
 
-Rustパッケージの公開まではnpmに旧版が残る場合があります。現時点のチェックアウトを使うには上のソースビルドを利用してください。配布パッケージでは `acm` と `agent-config-manager` の両方が同じRustバイナリを起動します。
+旧版 `@yama662607/agent-config-sync` 0.4.6 の `acsync` は、新版では `acm` というコマンド名になりました。新しいカタログと各プロバイダーの設定を確認するまで、旧版の `~/.acsync` は残してください。新版をnpmで取得できない場合は、上記のソースビルドを利用してください。
 
 ## スコープと設定
 
@@ -53,23 +53,23 @@ Claude と Codex の別アカウントは、任意のプロファイルとして
 
 ```toml
 [[profiles]]
-id = "claude-personal"
+id = "claude-work"
 provider = "claude"
-display_name = "Claude Personal"
+display_name = "Claude Work"
 short_code = "cp"
 tui_key = "P"
-home_dir = "~/.claude-personal"
+home_dir = "~/.claude-work"
 
 [[profiles]]
-id = "codex-team"
+id = "codex-work"
 provider = "codex"
-display_name = "Codex Team"
+display_name = "Codex Work"
 short_code = "xt"
 tui_key = "T"
-home_dir = "~/.codex-team"
+home_dir = "~/.codex-work"
 ```
 
-`--home -t claude-personal` で個別に選択でき、`default_targets` に ID を追加するか、`-t all` で全プロファイルを選択できます。標準の Claude・Codex はそれぞれ `CLAUDE_CONFIG_DIR`・`CODEX_HOME` を尊重します。パスは絶対パスまたは `~/` から指定し、`mcp_config`、`skills_dir`、Claude の `plugins_dir` で既定の場所を変更できます。Claude CLI で選択できない MCP・プラグインパスへのネイティブ操作はエラーになります。プロジェクトの MCP・スキルは同じプロバイダーのプロファイル間で共有されるため、1回だけ変更します。`doctor` はプロジェクトからの実行時も既定で登録プロファイルのホームのリンクを検査します。`--home doctor` はホームの MCP 設定も検査します。同じプロバイダーの実体またはリソースパスを共有する ID を複数選択するとエラーになります（シンボリックリンク経由を含む）。
+`--home -t claude-work` で個別に選択でき、`default_targets` に ID を追加するか、`-t all` で全プロファイルを選択できます。プロファイルが1つ以上ある場合、標準の Claude・Codex は既定の場所（`~/.claude` と `~/.claude.json`、および `~/.codex`）を使います。プロファイルが0件の場合は、それぞれ `CLAUDE_CONFIG_DIR`・`CODEX_HOME` を参照します。パスは絶対パスまたは `~/` から指定し、`mcp_config`、`skills_dir`、Claude の `plugins_dir` で既定の場所を変更できます。Claude CLI で選択できない MCP・プラグインパスへのネイティブ操作はエラーになります。プロジェクトの MCP・スキルは同じプロバイダーのプロファイル間で共有されるため、1回だけ変更します。`doctor` はプロジェクトからの実行時も既定で登録プロファイルのホームのリンクを検査します。`--home doctor` はホームの MCP 設定も検査します。同じプロバイダーの実体またはリソースパスを共有する ID を複数選択するとエラーになります（シンボリックリンク経由を含む）。
 
 ## MCPサーバー
 

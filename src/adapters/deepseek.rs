@@ -273,12 +273,8 @@ pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> 
 
     // Remove any standalone override disable/config patch for this id
     patches.retain(|p| {
-        if p.get("id").and_then(serde_yaml::Value::as_str) == Some(&expected_id)
-            && p.get("name").is_none()
-        {
-            return false;
-        }
-        true
+        p.get("id").and_then(serde_yaml::Value::as_str) != Some(&expected_id)
+            || p.get("name").is_some()
     });
 
     write_patch_list(path, &patches)

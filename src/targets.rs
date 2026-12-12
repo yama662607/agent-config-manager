@@ -43,6 +43,8 @@ struct Profile {
 #[derive(Debug, Clone)]
 pub struct TargetRegistry {
     targets: Vec<TargetInstance>,
+    claude_home_override: Option<PathBuf>,
+    codex_home_override: Option<PathBuf>,
 }
 
 fn resolve_path(value: &str, home: &Path) -> anyhow::Result<PathBuf> {
@@ -128,15 +130,27 @@ impl TargetRegistry {
         claude_home: Option<&Path>,
         codex_home: Option<&Path>,
     ) -> anyhow::Result<Self> {
+        let profiles: Vec<Profile> = match config.get("profiles") {
+            Some(value) => value
+                .clone()
+                .try_into()
+                .context("invalid profiles configuration")?,
+            None => Vec::new(),
+        };
+        let enabled_override = |path: Option<&Path>| {
+            path.filter(|path| profiles.is_empty() && !path.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        };
+        let claude_home_override = enabled_override(claude_home);
+        let codex_home_override = enabled_override(codex_home);
         let mut targets = Vec::new();
         for &provider in TargetName::all() {
             let spec = provider.spec();
             let override_home = match provider {
-                TargetName::Claude => claude_home,
-                TargetName::Codex => codex_home,
+                TargetName::Claude => claude_home_override.as_deref(),
+                TargetName::Codex => codex_home_override.as_deref(),
                 _ => None,
-            }
-            .filter(|p| !p.as_os_str().is_empty());
+            };
             let default_home = match provider {
                 TargetName::Claude => home.join(".claude"),
                 TargetName::Codex => home.join(".codex"),
@@ -178,13 +192,6 @@ impl TargetRegistry {
                 builtin: true,
             });
         }
-        let profiles: Vec<Profile> = match config.get("profiles") {
-            Some(value) => value
-                .clone()
-                .try_into()
-                .context("invalid profiles configuration")?,
-            None => Vec::new(),
-        };
         let mut ids: HashSet<String> = TargetName::all()
             .iter()
             .flat_map(|p| p.spec().aliases.iter().map(|s| (*s).to_owned()))
@@ -281,14 +288,26 @@ impl TargetRegistry {
                 builtin: false,
             });
         }
-        Ok(Self { targets })
+        Ok(Self {
+            targets,
+            claude_home_override,
+            codex_home_override,
+        })
+    }
+
+    pub(crate) fn builtin_home_override(&self, target: TargetName) -> Option<&Path> {
+        match target {
+            TargetName::Claude => self.claude_home_override.as_deref(),
+            TargetName::Codex => self.codex_home_override.as_deref(),
+            _ => None,
+        }
     }
 
     /// Load the current configuration and native environment without writing state.
     pub fn load() -> anyhow::Result<Self> {
         let config = crate::paths::read_acm_config()?;
-        let claude = crate::paths::provider_home_override(TargetName::Claude);
-        let codex = crate::paths::provider_home_override(TargetName::Codex);
+        let claude = crate::paths::provider_home_from_env(TargetName::Claude);
+        let codex = crate::paths::provider_home_from_env(TargetName::Codex);
         Self::from_config(
             &config,
             &crate::paths::home_dir(),

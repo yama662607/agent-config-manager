@@ -21,7 +21,7 @@ Release CI assembles native archives and an npm package for macOS, Linux, and Wi
 npm install -g @yama662607/agent-config-manager
 ```
 
-The npm registry may still serve an earlier release until the maintainer publishes the Rust package. Use the source installation above to run this checkout. See [release preparation](docs/rust-migration.md#release-preparation).
+Migrating from `@yama662607/agent-config-sync` 0.4.6? The new command is `acm`. Keep your `~/.acsync` directory until you have verified the new catalog and provider settings. If the new package is unavailable, use the source installation above. See [release preparation](docs/rust-migration.md#release-preparation).
 
 ## Scopes and configuration
 
@@ -54,23 +54,23 @@ Additional Claude and Codex accounts can be configured as opt-in profiles:
 
 ```toml
 [[profiles]]
-id = "claude-personal"
+id = "claude-work"
 provider = "claude"
-display_name = "Claude Personal"
+display_name = "Claude Work"
 short_code = "cp"
 tui_key = "P"
-home_dir = "~/.claude-personal"
+home_dir = "~/.claude-work"
 
 [[profiles]]
-id = "codex-team"
+id = "codex-work"
 provider = "codex"
-display_name = "Codex Team"
+display_name = "Codex Work"
 short_code = "xt"
 tui_key = "T"
-home_dir = "~/.codex-team"
+home_dir = "~/.codex-work"
 ```
 
-Select one with `--home -t claude-personal`, include IDs in `default_targets`, or use `-t all` to include all configured profiles. The standard Claude and Codex targets also respect `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. Paths may be absolute or start with `~/`; optional `mcp_config`, `skills_dir`, and Claude `plugins_dir` override the defaults under `home_dir`. Claude CLI operations reject custom MCP or plugin paths that its native CLI cannot select. Project MCP and skill files are shared by profiles of the same provider and are changed once per operation. `doctor` checks registered profile home links by default, including from project scope; `--home doctor` also checks their home MCP configurations. Selecting multiple IDs for the same provider installation or resource path is rejected, including paths that resolve through symlinks.
+Select one with `--home -t claude-work`, include IDs in `default_targets`, or use `-t all` to include all configured profiles. With one or more profiles, the built-in Claude and Codex targets use their default locations (`~/.claude` with `~/.claude.json`, and `~/.codex`). With zero profiles, they honor `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. Paths may be absolute or start with `~/`; optional `mcp_config`, `skills_dir`, and Claude `plugins_dir` override the defaults under `home_dir`. Claude CLI operations reject custom MCP or plugin paths that its native CLI cannot select. Project MCP and skill files are shared by profiles of the same provider and are changed once per operation. `doctor` checks registered profile home links by default, including from project scope; `--home doctor` also checks their home MCP configurations. Selecting multiple IDs for the same provider installation or resource path is rejected, including paths that resolve through symlinks.
 
 ## MCP servers
 

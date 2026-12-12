@@ -19,10 +19,10 @@ pub enum Filter {
 impl Filter {
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Attention => "Attention",
-            Self::Active => "Active",
-            Self::Inactive => "Inactive",
+            Self::All => "すべて",
+            Self::Attention => "要確認",
+            Self::Active => "有効",
+            Self::Inactive => "未使用",
         }
     }
 
@@ -114,28 +114,28 @@ impl<'a> Row<'a> {
     pub fn placement(self, target: TargetName) -> (char, &'static str) {
         match self {
             Self::Skill(s) => match s.placement.get(&target) {
-                Some(S::Linked) => ('L', "Linked"),
-                Some(S::CopyCurrent) => ('C', "Current copy"),
-                Some(S::CopyStale) => ('!', "Stale copy"),
-                Some(S::BrokenLink) => ('X', "Broken link"),
-                Some(S::Registered) => ('R', "Registered"),
-                Some(S::Unlinked) => ('~', "Unlinked"),
-                _ => ('-', "Not installed"),
+                Some(S::Linked) => ('L', "リンク"),
+                Some(S::CopyCurrent) => ('C', "コピー"),
+                Some(S::CopyStale) => ('!', "更新あり"),
+                Some(S::BrokenLink) => ('X', "リンク切れ"),
+                Some(S::Registered) => ('R', "登録済み"),
+                Some(S::Unlinked) => ('~', "個別管理"),
+                _ => ('-', "未導入"),
             },
             Self::Mcp(m) => match m.state.get(&target).map(String::as_str) {
-                Some("synced") => ('+', "Synced"),
-                Some("inline") => ('I', "Inline"),
-                Some("disabled") => ('~', "Disabled"),
-                Some("differs") => ('!', "Differs from catalog"),
-                _ => ('-', "Not configured"),
+                Some("synced") => ('+', "同期済み"),
+                Some("inline") => ('I', "個別設定"),
+                Some("disabled") => ('~', "無効"),
+                Some("differs") => ('!', "設定差分"),
+                _ => ('-', "未設定"),
             },
             Self::Plugin(p) => match p.placement.get(&target) {
-                Some(P::NativeLinked) => ('+', "Native install recorded"),
-                Some(P::ConvertedLinked) => ('L', "Converted & linked"),
-                Some(P::Injected) => ('I', "Injected"),
-                Some(P::Broken) => ('X', "Missing payload"),
-                Some(P::Disabled) => ('~', "Disabled"),
-                _ => ('-', "Not installed"),
+                Some(P::NativeLinked) => ('+', "導入記録あり"),
+                Some(P::ConvertedLinked) => ('L', "変換済み"),
+                Some(P::Injected) => ('I', "展開済み"),
+                Some(P::Broken) => ('X', "ファイル欠落"),
+                Some(P::Disabled) => ('~', "無効"),
+                _ => ('-', "未導入"),
             },
             Self::Check(_) => unreachable!(),
         }

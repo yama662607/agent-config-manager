@@ -6,7 +6,7 @@ use ratatui::{backend::TestBackend, Terminal};
 use std::fs;
 
 #[test]
-fn profile_badge_and_shortcut_operate_on_the_selected_home() {
+fn profile_checkboxes_operate_on_the_selected_home() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let catalog = temp.path().join("catalog");
@@ -41,15 +41,18 @@ home_dir = "~/.claude-personal"
     terminal.draw(|frame| ui::render(frame, &mut app)).unwrap();
     let buffer = terminal.backend().buffer();
     let rendered: String = buffer.content().iter().map(|c| c.symbol()).collect();
-    assert!(
-        rendered.contains("cp:-"),
-        "profile badge missing: {rendered}"
-    );
-    assert!(
-        rendered.contains("/P"),
-        "profile shortcut missing: {rendered}"
-    );
-    app.handle_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::NONE));
+    assert!(rendered.contains("Claude Personal"));
+    for code in [
+        KeyCode::Char('P'),
+        KeyCode::Right,
+        KeyCode::Down,
+        KeyCode::Char(' '),
+        KeyCode::Enter,
+    ] {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    assert!(!home.join(".claude-personal/skills/fixture").exists());
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
     assert!(
         home.join(".claude-personal/skills/fixture/SKILL.md")
             .is_file(),

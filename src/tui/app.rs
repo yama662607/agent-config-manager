@@ -34,13 +34,18 @@ pub enum ActiveTab {
 pub enum Overlay {
     Help,
     Result,
-    Toggle,
+    Apply,
+    Update,
+    Discard,
     Remove,
     Repair,
 }
 impl Overlay {
     pub fn is_review(self) -> bool {
-        matches!(self, Self::Toggle | Self::Remove | Self::Repair)
+        matches!(
+            self,
+            Self::Apply | Self::Update | Self::Discard | Self::Remove | Self::Repair
+        )
     }
 }
 pub struct App {
@@ -49,6 +54,8 @@ pub struct App {
     pub overlay_scroll: u16,
     pub target_index: usize,
     pub expanded: bool,
+    pub editing: bool,
+    pub changes: Vec<TargetName>,
     pub selected_check_index: usize,
     pub check_list_state: ListState,
     pub page_size: usize,
@@ -112,6 +119,8 @@ impl App {
             overlay_scroll: 0,
             target_index: 0,
             expanded: false,
+            editing: false,
+            changes: Vec::new(),
             selected_check_index: 0,
             check_list_state: ListState::default(),
             page_size: 10,
@@ -189,17 +198,18 @@ impl App {
 
     pub fn toggle_scope(&mut self) {
         if self.is_home_scope && crate::paths::is_home_scope(&self.initial_project_root) {
-            self.status_message = Some("Already in home scope; restart ACM from a project directory to manage project settings".into());
+            self.status_message =
+                Some("ホームから起動しています。プロジェクト内で acm を起動してください。".into());
             return;
         }
         self.is_home_scope = !self.is_home_scope;
         if self.is_home_scope {
             self.project_root = home_dir();
-            self.status_message = Some("Switched scope to Global (~/)".to_string());
+            self.status_message = Some("ホームの設定を表示中です。".to_string());
         } else {
             self.project_root = self.initial_project_root.clone();
             self.status_message = Some(format!(
-                "Switched scope to Project ({})",
+                "プロジェクトを表示中  {}",
                 self.project_root.display()
             ));
         }
@@ -353,7 +363,7 @@ impl App {
     }
 
     fn no_selection(&mut self) {
-        self.status_message = Some("No item selected; no changes made".into());
+        self.status_message = Some("選択できる項目がありません。".into());
     }
 
     fn perform_targets(
@@ -370,24 +380,25 @@ impl App {
                 && matches!(self.active_tab, ActiveTab::Skills | ActiveTab::Mcp)
                 && !providers.insert(target.provider())
             {
-                results.push(format!("{target}: shared project configuration; unchanged"));
+                results.push(format!("{target}: プロジェクトで共有済み"));
                 continue;
             }
+            let label = self.target_label(target);
             match operation(target) {
-                Ok(detail) => results.push(format!("{target}: {detail}")),
+                Ok(detail) => results.push(format!("{label}  {detail}")),
                 Err(error) => {
-                    results.push(format!("{target}: failed ({error:#})"));
-                    failed.push(target.to_string());
+                    results.push(format!("{label}  失敗 ({error:#})"));
+                    failed.push(label);
                 }
             }
         }
         self.status_message = Some(if results.is_empty() {
-            format!("{action}: no targets selected; no changes made")
+            format!("{action}  配布先がないため変更はありません。")
         } else if failed.is_empty() {
-            format!("{action}: {}", results.join("; "))
+            format!("{action}; {}", results.join("; "))
         } else {
             format!(
-                "Error during {action}: {}. Retry targets: {}",
+                "失敗した処理  {action}; {}; 再試行の対象  {}",
                 results.join("; "),
                 failed.join(",")
             )
@@ -406,17 +417,7 @@ impl App {
         .map(|message| crate::core::operations::redact_text(&message));
     }
 
-    pub fn toggle_single_target(&mut self, target: TargetName) {
-        if !self.targets.contains(&target) {
-            self.status_message = Some(format!(
-                "Target {target} is outside the configured targets; no changes made"
-            ));
-            return;
-        }
-        self.toggle_selected(&[target], true);
-    }
-
-    fn toggle_selected(&mut self, targets: &[TargetName], individual: bool) {
+    fn apply_changes(&mut self, targets: &[TargetName]) {
         let root = self.project_root.clone();
         match self.active_tab {
             ActiveTab::Skills => {
@@ -428,20 +429,20 @@ impl App {
                 else {
                     return self.no_selection();
                 };
-                self.perform_targets(&format!("Toggle skill {}", skill.name), targets, |target| {
-                    let disable = if individual {
-                        skill.targets.contains(&target)
-                    } else {
-                        skill.enabled
-                    };
-                    if disable {
-                        skill_remove(&root, &skill.name, &[target])?;
-                        Ok("disabled".into())
-                    } else {
-                        skill_add(&root, &skill.name, &[target], None)?;
-                        Ok("enabled".into())
-                    }
-                });
+                self.perform_targets(
+                    &format!("スキルの配布先を変更  {}", skill.name),
+                    targets,
+                    |target| {
+                        let disable = skill.targets.contains(&target);
+                        if disable {
+                            skill_remove(&root, &skill.name, &[target])?;
+                            Ok("解除しました".into())
+                        } else {
+                            skill_add(&root, &skill.name, &[target], None)?;
+                            Ok("追加しました".into())
+                        }
+                    },
+                );
             }
             ActiveTab::Mcp => {
                 let Some(mcp) = self
@@ -456,32 +457,39 @@ impl App {
                     self.status_message = Some("This MCP is managed by a plugin; use the Plugins tab to change its installation".into());
                     return;
                 }
-                self.perform_targets(&format!("Toggle MCP {}", mcp.name), targets, |target| {
-                    let state = mcp
-                        .state
-                        .get(&target)
-                        .map(String::as_str)
-                        .unwrap_or("missing");
-                    let disable = if individual {
-                        !matches!(state, "missing" | "disabled")
-                    } else {
-                        mcp.enabled
-                    };
-                    if disable && state == "missing" {
-                        return Ok("not configured; unchanged".into());
-                    }
-                    if state == "missing" {
-                        crate::core::mcp::mcp_add(&root, &mcp.name, &[target], Some(&mcp.recipe))?;
-                    } else {
-                        let (key, _) = mcp_native_identity(&root, &mcp, target)?;
-                        if disable {
-                            mcp_disable(&root, &key, &[target])?;
+                self.perform_targets(
+                    &format!("MCPの設定を変更  {}", mcp.name),
+                    targets,
+                    |target| {
+                        let state = mcp
+                            .state
+                            .get(&target)
+                            .map(String::as_str)
+                            .unwrap_or("missing");
+                        let disable = !matches!(state, "missing" | "disabled");
+                        if state == "missing" {
+                            crate::core::mcp::mcp_add(
+                                &root,
+                                &mcp.name,
+                                &[target],
+                                Some(&mcp.recipe),
+                            )?;
                         } else {
-                            mcp_enable(&root, &key, &[target])?;
+                            let (key, _) = mcp_native_identity(&root, &mcp, target)?;
+                            if disable {
+                                mcp_disable(&root, &key, &[target])?;
+                            } else {
+                                mcp_enable(&root, &key, &[target])?;
+                            }
                         }
-                    }
-                    Ok(if disable { "disabled" } else { "enabled" }.into())
-                });
+                        Ok(if disable {
+                            "無効にしました"
+                        } else {
+                            "有効にしました"
+                        }
+                        .into())
+                    },
+                );
             }
             ActiveTab::Plugins => {
                 let Some(plugin) = self
@@ -492,20 +500,20 @@ impl App {
                 else {
                     return self.no_selection();
                 };
-                self.perform_targets(&format!("Toggle plugin {}", plugin.id), targets, |target| {
-                    let disable = if individual {
-                        plugin.targets.contains(&target)
-                    } else {
-                        plugin.enabled
-                    };
-                    if disable {
-                        plugin_remove(&root, &plugin.id, &[target])?;
-                        Ok("uninstalled".into())
-                    } else {
-                        plugin_install(&root, &plugin.id, &[target])?;
-                        Ok("installed".into())
-                    }
-                });
+                self.perform_targets(
+                    &format!("プラグインの配布先を変更  {}", plugin.id),
+                    targets,
+                    |target| {
+                        let disable = plugin.targets.contains(&target);
+                        if disable {
+                            plugin_remove(&root, &plugin.id, &[target])?;
+                            Ok("解除しました".into())
+                        } else {
+                            plugin_install(&root, &plugin.id, &[target])?;
+                            Ok("インストールしました".into())
+                        }
+                    },
+                );
             }
             ActiveTab::Doctor => {}
         }
@@ -563,21 +571,7 @@ impl App {
                     }
                     [target] => self.prepare_mcp_editor(*target),
                     _ => {
-                        let key_hints = self
-                            .targets
-                            .iter()
-                            .filter(|t| t.tui_key() != '\0')
-                            .map(|t| t.tui_key().to_string())
-                            .collect::<Vec<_>>()
-                            .join("/");
-                        self.status_message = Some(format!(
-                            "Edit MCP target: {}. Press {key_hints} to choose; Esc cancels",
-                            targets
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        ));
+                        self.status_message = None;
                         self.target_index = 0;
                         self.pending_edit_targets = targets;
                     }
@@ -683,7 +677,7 @@ impl App {
                     return self.no_selection();
                 };
                 self.perform_targets(
-                    &format!("Update skill {}", skill.name),
+                    &format!("スキルの更新  {}", skill.name),
                     &targets,
                     |target| {
                         let result = skill_update(&root, Some(&skill.name), &[target], false)?;
@@ -694,7 +688,7 @@ impl App {
                             .collect::<Vec<_>>()
                             .join(", ");
                         Ok(format!(
-                            "updated {}, skipped {}{}",
+                            "更新 {}件、スキップ {}件{}",
                             result.updated_count,
                             result.skipped_count,
                             if reasons.is_empty() {
@@ -717,7 +711,7 @@ impl App {
                 };
                 self.status_message = Some(match crate::core::plugin::plugin_update(&root, &plugin.id, &targets) {
                     Ok(result) => format!("Plugin {}: {}", plugin.id, result.message),
-                    Err(error) => format!("Error updating plugin {}: {error:#}. Earlier source/provider changes may remain; inspect status before retrying", plugin.id),
+                    Err(error) => format!("プラグイン {} の更新に失敗しました。一部は反映済みの可能性があります。{error:#}", plugin.id),
                 });
                 self.refresh_after_action();
             }
@@ -739,11 +733,11 @@ impl App {
                     return self.no_selection();
                 };
                 self.perform_targets(
-                    &format!("Remove skill {}", skill.name),
+                    &format!("スキルの一括解除  {}", skill.name),
                     &targets,
                     |target| {
                         skill_remove(&root, &skill.name, &[target])?;
-                        Ok("removed".into())
+                        Ok("解除しました".into())
                     },
                 );
             }
@@ -757,11 +751,11 @@ impl App {
                     return self.no_selection();
                 };
                 self.perform_targets(
-                    &format!("Remove plugin {}", plugin.id),
+                    &format!("プラグインの一括解除  {}", plugin.id),
                     &targets,
                     |target| {
                         plugin_remove(&root, &plugin.id, &[target])?;
-                        Ok("uninstalled".into())
+                        Ok("解除しました".into())
                     },
                 );
             }
@@ -780,7 +774,7 @@ impl App {
                     })
                     .count();
                 self.status_message = Some(format!(
-                    "Repair completed: fixed {} issues; {} warnings/errors remain",
+                    "修復済み {}件; 残っている警告・エラー {}件",
                     report.fixed_count, remaining
                 ));
                 self.refresh_after_action();
@@ -788,63 +782,165 @@ impl App {
             }
             Err(error) => {
                 self.status_message = Some(format!(
-                    "Error repairing diagnostics: {error:#}. Earlier repairs may remain applied"
+                    "修復に失敗しました。一部は反映済みの可能性があります。{error:#}"
                 ));
                 self.refresh_after_action();
             }
         }
     }
 
-    fn show(&mut self, overlay: Overlay) {
-        self.overlay_scroll = 0;
+    // Project skills and MCP settings are shared by profiles of the same provider.
+    pub fn destinations(&self) -> Vec<TargetName> {
+        let mut seen = std::collections::HashSet::new();
+        self.targets
+            .iter()
+            .copied()
+            .filter(|t| {
+                self.is_home_scope
+                    || self.active_tab == ActiveTab::Plugins
+                    || seen.insert(t.provider())
+            })
+            .collect()
+    }
+
+    pub fn target_label(&self, t: TargetName) -> String {
+        if !self.is_home_scope && self.active_tab != ActiveTab::Plugins {
+            t.provider().display_name().into()
+        } else {
+            t.display_name().into()
+        }
+    }
+
+    pub fn unavailable(&self, t: TargetName) -> bool {
+        self.active_tab == ActiveTab::Plugins
+            && !self.is_home_scope
+            && !t.spec().supports_project_plugins
+    }
+
+    fn begin_targets(&mut self) {
+        match self.rows().get(self.index()) {
+            None => return self.no_selection(),
+            Some(Row::Mcp(m)) if m.plugin.is_some() => {
+                self.status_message =
+                    Some("プラグインが管理しています。3 でプラグインを開いてください。".into());
+                return;
+            }
+            _ => {}
+        }
         self.target_index = 0;
-        self.overlay = Some(overlay);
+        self.editing = true;
+        self.preview_scroll = 0;
+        self.status_message = None;
+    }
+
+    fn leave_targets(&mut self) {
+        self.editing = false;
+        self.changes.clear();
+        self.target_index = 0;
+        self.preview_scroll = 0;
+    }
+
+    fn target_key(&mut self, key: KeyEvent) {
+        use KeyCode::*;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let targets = self.destinations();
+        let last = targets.len().saturating_sub(1);
+        match (ctrl, alt, key.code) {
+            (_, _, Up) | (false, false, Char('k')) | (true, _, Char('p')) => {
+                self.target_index = self.target_index.saturating_sub(1)
+            }
+            (_, _, Down) | (false, false, Char('j')) | (true, _, Char('n')) => {
+                self.target_index = (self.target_index + 1).min(last)
+            }
+            (_, _, Home) | (true, _, Char('a')) | (_, true, Char('<')) => self.target_index = 0,
+            (_, _, End) | (true, _, Char('e')) | (_, true, Char('>')) => self.target_index = last,
+            (true, _, Char('v')) | (_, _, PageDown) => {
+                self.target_index = (self.target_index + 5).min(last)
+            }
+            (_, true, Char('v')) | (_, _, PageUp) => {
+                self.target_index = self.target_index.saturating_sub(5)
+            }
+            (false, false, Char(' ')) => {
+                let Some(&t) = targets.get(self.target_index) else {
+                    return;
+                };
+                if self.unavailable(t) {
+                    self.status_message = Some("この配布先はホームでのみ設定できます。".into());
+                    return;
+                }
+                self.status_message = None;
+                if let Some(pos) = self.changes.iter().position(|&v| v == t) {
+                    self.changes.remove(pos);
+                } else {
+                    self.changes.push(t);
+                }
+            }
+            (_, _, Enter) if !self.changes.is_empty() => self.show(Overlay::Apply),
+            (_, _, Enter) => {
+                self.status_message =
+                    Some("変更はありません。Space でチェックを切り替えます。".into())
+            }
+            (_, _, Esc | Left) | (true, _, Char('b' | 'g')) | (false, false, Char('q')) => {
+                if self.changes.is_empty() {
+                    self.leave_targets();
+                    self.status_message = None;
+                } else {
+                    self.show(Overlay::Discard);
+                }
+            }
+            (false, false, Char('?')) => self.show(Overlay::Help),
+            _ => {}
+        }
+    }
+
+    fn show(&mut self, panel: Overlay) {
+        self.overlay_scroll = 0;
+        self.overlay = Some(panel);
     }
 
     fn handle_overlay(&mut self, panel: Overlay, key: KeyEvent) {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if panel == Overlay::Toggle {
-            let count = self.targets.len() + 1;
-            if key.code == Right || (ctrl && key.code == Char('f')) {
-                self.target_index = (self.target_index + 1) % count;
-                self.overlay_scroll = 0;
-                return;
-            }
-            if key.code == Left || (ctrl && key.code == Char('b')) {
-                self.target_index = (self.target_index + count - 1) % count;
-                self.overlay_scroll = 0;
-                return;
-            }
-        }
-        match key.code {
-            Char('y') if key.modifiers.is_empty() && panel.is_review() => {
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        match (ctrl, alt, key.code) {
+            (false, false, Char('y')) if panel.is_review() => {
                 self.overlay = None;
                 match panel {
-                    Overlay::Toggle if self.target_index != 0 => {
-                        self.toggle_single_target(self.targets[self.target_index - 1])
+                    Overlay::Apply => {
+                        let targets = std::mem::take(&mut self.changes);
+                        self.leave_targets();
+                        self.apply_changes(&targets);
                     }
-                    Overlay::Toggle => self.toggle_selected(&self.targets.clone(), false),
+                    Overlay::Discard => {
+                        self.leave_targets();
+                        self.status_message =
+                            Some("選択を取り消しました。設定は変わっていません。".into());
+                        return;
+                    }
                     Overlay::Remove => self.delete_selected(),
+                    Overlay::Update => self.update_selected(),
                     Overlay::Repair => self.repair(),
                     _ => unreachable!(),
                 }
+                self.show(Overlay::Result);
             }
-            Down | Char('j') => self.overlay_scroll = self.overlay_scroll.saturating_add(1),
-            Up | Char('k') => self.overlay_scroll = self.overlay_scroll.saturating_sub(1),
-            Char('n') if ctrl => self.overlay_scroll = self.overlay_scroll.saturating_add(1),
-            Char('p') if ctrl => self.overlay_scroll = self.overlay_scroll.saturating_sub(1),
-            PageDown | Char('v') if ctrl || key.code == PageDown => {
+            (_, _, Down | Char('j' | 'J')) | (true, _, Char('n')) => {
+                self.overlay_scroll = self.overlay_scroll.saturating_add(1)
+            }
+            (_, _, Up | Char('k' | 'K')) | (true, _, Char('p')) => {
+                self.overlay_scroll = self.overlay_scroll.saturating_sub(1)
+            }
+            (_, _, PageDown) | (true, _, Char('v')) => {
                 self.overlay_scroll = self.overlay_scroll.saturating_add(5)
             }
-            PageUp | Char('v')
-                if key.modifiers.contains(KeyModifiers::ALT) || key.code == PageUp =>
-            {
+            (_, _, PageUp) | (_, true, Char('v')) => {
                 self.overlay_scroll = self.overlay_scroll.saturating_sub(5)
             }
-            Esc | Char('q' | '?' | 'n') => self.overlay = None,
-            Char('g') if ctrl => self.overlay = None,
-            Enter if !panel.is_review() => self.overlay = None,
+            (_, _, Home) | (true, _, Char('a')) => self.overlay_scroll = 0,
+            (_, _, End) | (true, _, Char('e')) => self.overlay_scroll = u16::MAX,
+            (_, _, Esc | Char('q' | '?' | 'n')) | (true, _, Char('g')) => self.overlay = None,
+            (_, _, Enter) if !panel.is_review() => self.overlay = None,
             _ => {}
         }
     }
@@ -871,11 +967,14 @@ impl App {
         if let Some(panel) = self.overlay {
             return self.handle_overlay(panel, key);
         }
+        if self.editing {
+            return self.target_key(key);
+        }
         let cancel = key.code == Esc || (ctrl && key.code == Char('g'));
         if !self.pending_edit_targets.is_empty() {
             if cancel {
                 self.pending_edit_targets.clear();
-                self.status_message = Some("Editing cancelled; no changes made".into());
+                self.status_message = Some("編集を取り消しました。".into());
             } else if matches!(key.code, Up | Down) || (ctrl && matches!(key.code, Char('n' | 'p')))
             {
                 let count = self.pending_edit_targets.len();
@@ -944,7 +1043,13 @@ impl App {
                     self.expanded = false;
                     self.preview_scroll = 0;
                 }
-                (true, _, Char('f')) => self.expanded = true,
+                (true, _, Char('f')) if self.active_tab == ActiveTab::Doctor => {
+                    self.expanded = true
+                }
+                (true, _, Char('f')) => {
+                    self.expanded = false;
+                    self.begin_targets();
+                }
                 (true, _, Char('l')) => {
                     self.status_message = None;
                     self.refresh();
@@ -984,40 +1089,40 @@ impl App {
             Char('k') => self.nav_up(),
             Home => self.select(0),
             End => self.select(usize::MAX),
-            Left | Right | Enter => {
-                self.expanded = key.code == Right || (key.code == Enter && !self.expanded);
+            Left => {
+                self.expanded = false;
                 self.preview_scroll = 0;
             }
-            PageDown | Char('J') => self.preview_scroll = self.preview_scroll.saturating_add(5),
-            PageUp | Char('K') => self.preview_scroll = self.preview_scroll.saturating_sub(5),
-            Char(' ')
-                if self.active_tab == ActiveTab::Mcp
-                    && self
-                        .filtered_mcps()
-                        .get(self.index())
-                        .is_some_and(|m| m.plugin.is_some()) =>
-            {
-                self.status_message = Some("Plugin-managed MCP. Use the Plugins tab.".into())
+            Right | Enter if doctor => {
+                self.expanded = !self.expanded;
+                self.preview_scroll = 0;
             }
+            Right | Enter | Char(' ') if !doctor => {
+                self.expanded = false;
+                self.begin_targets();
+            }
+            Char('i') => {
+                self.expanded = !self.expanded;
+                self.preview_scroll = 0;
+            }
+            PageDown | Char('J') => {
+                self.expanded = true;
+                self.preview_scroll = self.preview_scroll.saturating_add(5)
+            }
+            PageUp | Char('K') => self.preview_scroll = self.preview_scroll.saturating_sub(5),
             Char(' ') if doctor => self.show(Overlay::Repair),
-            Char(' ') | Char('d') if key.code == Char(' ') || editable => {
+            Char('d' | 'u') if editable => {
                 if self.rows().get(self.index()).is_none() {
                     self.no_selection();
                 } else {
                     self.show(if key.code == Char('d') {
                         Overlay::Remove
                     } else {
-                        Overlay::Toggle
+                        Overlay::Update
                     });
                 }
             }
             Char('e') if !doctor => self.edit_selected(),
-            Char('u') if editable => self.update_selected(),
-            Char(c) if !doctor => {
-                if let Some(target) = TargetName::from_tui_key(c) {
-                    self.toggle_single_target(target);
-                }
-            }
             _ => {}
         }
     }

@@ -224,6 +224,10 @@ Publication stages into `dist-public`, checks for secrets and personal absolute 
 
 Run `acm` inside a project or `acm -H` for your home configuration. The interactive interface is in Japanese. Check the scope at the top before making changes.
 
+**Distribute multiple skills** by pressing Space on each catalog skill in the list. Press `a` to select or deselect all visible catalog skills. Marks survive filtering and searches and reset on tab or scope changes. Press →, then use Space to select destinations or `a` to select all eligible destinations. Enter reviews missing pairs by destination. Press `y` to add them or Esc to revise. Existing placements stay untouched. Grok is excluded if initial registration would also enable unselected skills.
+
+**To edit a single skill**, leave the list checkboxes empty.
+
 1. Press `/`, type part of a skill name and press Enter. Choose a match with ↑↓.
 2. Press → to open destinations. On narrow screens this replaces the list.
 3. Choose a destination with ↑↓. Space toggles its checkbox. Repeat for other destinations.

@@ -914,3 +914,108 @@ fn doctor_supports_paging_filtering_and_narrow_layouts() {
     press(&mut app, 'n');
     assert_eq!(app.rows().len(), 1);
 }
+
+fn batch_fixture(fixture: &Fixture, targets: Vec<TargetName>) -> App {
+    for name in ["alpha", "beta", "other"] {
+        add_skill(
+            name,
+            &format!("---\nname: {name}\ndescription: Test skill.\n---\n{name}"),
+        )
+        .unwrap();
+    }
+    App::new(fixture.project.clone(), targets)
+}
+
+#[test]
+fn batch_distributes_only_missing_pairs_across_searches() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let _env = IsolatedEnvironment::new(&fixture);
+    let mut app = batch_fixture(&fixture, vec![TargetName::Claude, TargetName::Codex]);
+    let existing = fixture.project.join(".claude/skills/alpha/SKILL.md");
+    write(&existing, "local edits");
+    app.refresh();
+    press(&mut app, ' ');
+    press(&mut app, '/');
+    for c in "beta".chars() {
+        press(&mut app, c);
+    }
+    enter(&mut app);
+    press(&mut app, 'a');
+    assert!(screen(&mut app, 90, 20).contains("非表示1件"));
+    ctrl(&mut app, 'f');
+    press(&mut app, ' ');
+    ctrl(&mut app, 'n');
+    press(&mut app, ' ');
+    enter(&mut app);
+    let review = screen(&mut app, 90, 20);
+    assert!(review.contains("追加3件") && review.contains("配布済み1件"));
+    assert_eq!(review.matches("+ alpha").count(), 1);
+    assert_eq!(review.matches("+ beta").count(), 2);
+    ctrl(&mut app, 'g');
+    assert!(!fixture.project.join(".codex").exists());
+    enter(&mut app);
+    press(&mut app, 'y');
+    assert!(screen(&mut app, 90, 20).contains("3件追加"));
+    assert_eq!(fs::read_to_string(&existing).unwrap(), "local edits");
+    for provider in [".claude", ".codex"] {
+        let skills = fixture.project.join(provider).join("skills");
+        for name in ["alpha", "beta"] {
+            assert!(skills.join(name).join("SKILL.md").is_file());
+        }
+        assert!(!skills.join("other").exists());
+    }
+}
+
+#[test]
+fn batch_select_all_cancels_and_clears_on_scope_change() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let _env = IsolatedEnvironment::new(&fixture);
+    let mut app = batch_fixture(&fixture, vec![TargetName::Claude, TargetName::Codex]);
+    press(&mut app, 'a');
+    enter(&mut app);
+    press(&mut app, 'a');
+    assert!(screen(&mut app, 42, 12).contains("追加6件"));
+    press(&mut app, 'a');
+    assert!(app.changes.is_empty());
+    press(&mut app, 'a');
+    ctrl(&mut app, 'b');
+    press(&mut app, 'y');
+    assert!(!app.editing && app.changes.is_empty());
+    assert!(screen(&mut app, 80, 18).contains("3件選択中"));
+    press(&mut app, 'H');
+    assert!(!screen(&mut app, 80, 18).contains("一括配布"));
+    assert!(!fixture.project.join(".claude").exists());
+    assert!(!fixture.project.join(".codex").exists());
+}
+
+#[test]
+fn batch_preserves_late_files_and_reports_partial_failure() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let _env = IsolatedEnvironment::new(&fixture);
+    let mut app = batch_fixture(&fixture, vec![TargetName::Claude, TargetName::Grok]);
+    press(&mut app, ' ');
+    enter(&mut app);
+    press(&mut app, 'a');
+    assert_eq!(app.changes, vec![TargetName::Claude]);
+    assert!(screen(&mut app, 100, 18).contains("部分配布できません"));
+    ctrl(&mut app, 'g');
+    press(&mut app, 'y');
+    ctrl(&mut app, 'n');
+    press(&mut app, ' ');
+    enter(&mut app);
+    press(&mut app, ' ');
+    enter(&mut app);
+    let path = fixture.project.join(".claude/skills/alpha/SKILL.md");
+    write(&path, "preserve");
+    press(&mut app, 'y');
+    assert!(screen(&mut app, 100, 20).contains("追加 1件  失敗 1件"));
+    assert_eq!(fs::read_to_string(path).unwrap(), "preserve");
+    assert!(fixture
+        .project
+        .join(".claude/skills/beta/SKILL.md")
+        .is_file());
+    assert!(!fixture.project.join(".grok").exists());
+}

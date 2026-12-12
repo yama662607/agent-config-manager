@@ -132,10 +132,19 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(" H  範囲を切替").style(fg(DIM)), hint);
     if app.editing {
         f.render_widget(
-            Paragraph::new(format!(
-                " 変更予定  {}件    まだ反映していません",
-                app.changes.len()
-            ))
+            Paragraph::new(if app.marked.is_empty() {
+                format!(" 変更予定  {}件    まだ反映していません", app.changes.len())
+            } else {
+                format!(
+                    " {}スキル  {}配布先  追加{}件",
+                    app.marked.len(),
+                    app.changes.len(),
+                    app.changes
+                        .iter()
+                        .map(|&t| app.additions(t).count())
+                        .sum::<usize>()
+                )
+            })
             .style(fg(GOLD).bg(PANEL)),
             search,
         );
@@ -190,12 +199,25 @@ fn list(f: &mut Frame, app: &mut App, area: Rect) {
     let n = rows.len();
     let selected = app.index();
     let block = frame(
-        format!(
-            "{}一覧  {}/{}",
-            tab_name(app.active_tab),
-            if n == 0 { 0 } else { selected + 1 },
-            n
-        ),
+        if !app.marked.is_empty() {
+            let hidden = app.marked.len()
+                - rows
+                    .iter()
+                    .filter(|r| app.marked.contains(r.name()))
+                    .count();
+            if hidden > 0 {
+                format!("{}件選択中（非表示{}件）", app.marked.len(), hidden)
+            } else {
+                format!("スキル  {}件選択中", app.marked.len())
+            }
+        } else {
+            format!(
+                "{}一覧  {}/{}",
+                tab_name(app.active_tab),
+                if n == 0 { 0 } else { selected + 1 },
+                n
+            )
+        },
         !app.editing,
     );
     let inner = block.inner(area);
@@ -240,8 +262,21 @@ fn list(f: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 row.name().to_string()
             };
+            let (mark, tint) = match row {
+                Row::Skill(s) if app.marked.contains(&s.name) => ("[x] ", MINT),
+                Row::Skill(s) if s.source == "catalog" => ("[ ] ", DIM),
+                Row::Skill(_) => ("    ", DIM),
+                _ => ("", DIM),
+            };
             ListItem::new(Line::from(vec![
-                span(fit(&name, inner.width.saturating_sub(10) as usize), TEXT),
+                span(mark, tint),
+                span(
+                    fit(
+                        &name,
+                        (inner.width.saturating_sub(10) as usize).saturating_sub(mark.len()),
+                    ),
+                    TEXT,
+                ),
                 span(format!(" {} ", fit(&label, 6)), color),
             ]))
         })
@@ -283,9 +318,11 @@ fn description(app: &App, row: Row) -> String {
     }
 }
 
-fn destinations(f: &mut Frame, app: &App, row: Row, area: Rect) {
+fn destinations(f: &mut Frame, app: &App, single: Option<Row>, area: Rect) {
     let targets = app.destinations();
-    let title = if matches!(row, Row::Mcp(_)) {
+    let title = if single.is_none() {
+        "一括配布（追加のみ）"
+    } else if matches!(single, Some(Row::Mcp(_))) {
         "有効にする環境"
     } else {
         "配布先"
@@ -306,7 +343,11 @@ fn destinations(f: &mut Frame, app: &App, row: Row, area: Rect) {
     ])
     .areas(inner);
     f.render_widget(
-        Paragraph::new(format!(" {}", row.name())).style(bold(BLUE)),
+        Paragraph::new(match single {
+            Some(row) => format!(" {}", row.name()),
+            None => format!(" {}件選択中  配布済みは維持", app.marked.len()),
+        })
+        .style(bold(BLUE)),
         name,
     );
     let mut state = ratatui::widgets::ListState::default();
@@ -317,33 +358,36 @@ fn destinations(f: &mut Frame, app: &App, row: Row, area: Rect) {
         .iter()
         .map(|&target| {
             let changed = app.changes.contains(&target);
-            let checked = row.installed(target) ^ changed;
-            let (code, placement) = row.placement(target);
-            let unavailable = app.unavailable(target);
-            let (label, color) = if unavailable {
-                ("ホームのみ", DIM)
-            } else if changed {
-                if checked {
-                    ("追加予定", MINT)
+            let (marker, label, color) = if let Some(row) = single {
+                let checked = row.installed(target) ^ changed;
+                let (code, placement) = row.placement(target);
+                if app.unavailable(target) {
+                    ("    ", "ホームのみ".to_string(), DIM)
+                } else if changed && checked {
+                    ("[x] ", "追加予定".into(), MINT)
+                } else if changed {
+                    ("[ ] ", "解除予定".into(), GOLD)
                 } else {
-                    ("解除予定", GOLD)
-                }
-            } else {
-                (
-                    placement,
-                    match code {
+                    let color = match code {
                         '!' | 'X' => GOLD,
                         _ if checked => MINT,
                         _ => DIM,
-                    },
-                )
-            };
-            let marker = if unavailable {
-                "    "
-            } else if checked {
-                "[x] "
+                    };
+                    (
+                        if checked { "[x] " } else { "[ ] " },
+                        placement.into(),
+                        color,
+                    )
+                }
             } else {
-                "[ ] "
+                let count = app.additions(target).count();
+                if count == 0 {
+                    ("    ", "配布済み".into(), DIM)
+                } else if changed {
+                    ("[x] ", format!("追加{}件", count), MINT)
+                } else {
+                    ("[ ] ", format!("未配布{}件", count), DIM)
+                }
             };
             let space = options.width.saturating_sub(7) as usize;
             let label_width = label.width().min(space / 2);
@@ -351,9 +395,9 @@ fn destinations(f: &mut Frame, app: &App, row: Row, area: Rect) {
                 span(marker, color),
                 span(
                     fit(&app.target_label(target), space.saturating_sub(label_width)),
-                    if unavailable { DIM } else { TEXT },
+                    if app.unavailable(target) { DIM } else { TEXT },
                 ),
-                span(fit(label, label_width), color),
+                span(fit(&label, label_width), color),
             ]))
         })
         .collect();
@@ -366,7 +410,13 @@ fn destinations(f: &mut Frame, app: &App, row: Row, area: Rect) {
         &mut state,
     );
     if about.height > 1 {
-        let info = description(app, row);
+        let info = match single {
+            Some(row) => description(app, row),
+            None => format!(
+                "選択中のスキル\n{}",
+                app.marked.iter().cloned().collect::<Vec<_>>().join("、")
+            ),
+        };
         f.render_widget(
             Paragraph::new(format!("\n{info}"))
                 .style(fg(DIM))
@@ -472,6 +522,15 @@ fn guide(f: &mut Frame, app: &App, area: Rect) {
         ("↑↓ 編集先を選択   Enter 編集", "Esc 戻る")
     } else if app.expanded {
         ("Ctrl+N/P スクロール  ← 戻る", "↑↓ 前後の項目   ? ヘルプ")
+    } else if app.editing && !app.marked.is_empty() {
+        if narrow {
+            ("↑↓ 移動  Space 選択  a 全選択", "Enter 確認  ← 戻る")
+        } else {
+            (
+                "↑↓ 配布先を選ぶ   Space 切替   a 全選択・解除",
+                "Enter 追加内容を確認   ← 一覧へ戻る   ? 操作方法",
+            )
+        }
     } else if app.editing {
         if narrow {
             ("↑↓ 選択  Space 切替", "Enter 確認   ← 戻る")
@@ -486,6 +545,23 @@ fn guide(f: &mut Frame, app: &App, area: Rect) {
             "↑↓ 選択  → 詳細  Space 修復確認",
             "f 絞り込み  ? 操作方法  q 終了",
         )
+    } else if app.active_tab == ActiveTab::Skills {
+        if narrow {
+            (
+                "↑↓ 移動  Space 選択  → 配布先",
+                "/ 検索  a 全選択  ? 操作方法",
+            )
+        } else if !app.marked.is_empty() {
+            (
+                "↑↓ 移動   Space 選択・解除   → 一括配布へ   / 検索",
+                "a 表示分を全選択・解除   Esc 戻る   ? 操作方法",
+            )
+        } else {
+            (
+                "↑↓ 移動   Space 複数選択   → 配布先   / 検索   i 詳細",
+                "a 表示分を全選択   Tab 種類   f 絞り込み   ? 操作方法   q 終了",
+            )
+        }
     } else if narrow {
         ("↑↓ 選択  → 配布先  / 検索", "Tab 切替  ? 操作方法  q 終了")
     } else {
@@ -511,7 +587,11 @@ fn popup(f: &mut Frame, app: &mut App, panel: Overlay) {
     let title = match panel {
         Overlay::Help => {
             lines.extend([
-                heading("配布先を変更する"),
+                heading("スキルをまとめて追加する"),
+                Line::from("一覧で Space を押して選択。a で表示中のカタログ分を全選択・解除。"),
+                Line::from("検索を変えても選択は維持。→ で配布先へ。Space または a で選択。"),
+                Line::from("Enter で未配布分を確認し、y で追加。配布済みは変更しません。"),
+                heading("1件の配布先を変更する（一覧でチェックなし）"),
                 Line::from("1  上部で範囲を確認。/ で名前を検索し、Enter で決定。"),
                 Line::from("2  → で配布先へ。↑↓ で配布先を選び、Space でチェック。"),
                 Line::from("3  Enter で変更点を確認。y で反映。Esc で選び直す。"),
@@ -546,12 +626,39 @@ fn popup(f: &mut Frame, app: &mut App, panel: Overlay) {
             );
             "操作結果"
         }
+        Overlay::Apply if !app.marked.is_empty() => {
+            lines.push(Line::from(scope(app)));
+            let count: usize = app.changes.iter().map(|&t| app.additions(t).count()).sum();
+            let skipped = app.marked.len() * app.changes.len() - count;
+            lines.push(heading(format!(
+                "{}スキル × {}配布先  追加{}件  配布済み{}件は維持",
+                app.marked.len(),
+                app.changes.len(),
+                count,
+                skipped
+            )));
+            for &target in &app.changes {
+                lines.push(Line::from(span(
+                    format!(
+                        "{}  {}件追加",
+                        app.target_label(target),
+                        app.additions(target).count()
+                    ),
+                    MINT,
+                )));
+                lines.extend(
+                    app.additions(target)
+                        .map(|skill| Line::from(format!("  + {}", skill.name))),
+                );
+            }
+            "一括配布の確認"
+        }
         Overlay::Discard => {
             lines.push(heading(format!(
                 "未反映の変更が {} 件あります。",
                 app.changes.len()
             )));
-            lines.push(Line::from("選択を破棄して一覧に戻りますか？"));
+            lines.push(Line::from("配布先の選択を破棄して一覧に戻りますか？"));
             "選択の取り消し"
         }
         _ => {
@@ -683,7 +790,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     let (left, right) = if app.expanded || (!wide && app.editing) {
         (Rect::default(), body)
     } else if wide {
-        let [a, b] = Layout::horizontal([C::Percentage(44), C::Percentage(56)]).areas(body);
+        let [a, b] = Layout::horizontal([C::Percentage(47), C::Percentage(53)]).areas(body);
         (a, b)
     } else {
         (body, Rect::default())
@@ -692,7 +799,9 @@ pub fn render(f: &mut Frame, app: &mut App) {
         list(f, app, left);
     }
     if right.width > 0 {
-        if let Some(&row) = app.rows().get(app.index()) {
+        if !app.marked.is_empty() && !app.expanded {
+            destinations(f, app, None, right);
+        } else if let Some(&row) = app.rows().get(app.index()) {
             if app.expanded || app.active_tab == ActiveTab::Doctor {
                 let lines = details(app, row);
                 scroll_panel(
@@ -704,7 +813,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
                     app.expanded,
                 );
             } else {
-                destinations(f, app, row, right);
+                destinations(f, app, Some(row), right);
             }
         }
     }
@@ -715,10 +824,12 @@ pub fn render(f: &mut Frame, app: &mut App) {
             status,
         );
     } else if let Some(msg) = &app.status_message {
-        f.render_widget(
-            Paragraph::new(format!(" !  {}", redact_text(msg))).style(fg(GOLD)),
-            status,
-        );
+        let message = redact_text(msg);
+        let summary = match message.split_once("; ") {
+            Some((first, _)) => format!(" {first}   ! 詳細"),
+            None => format!(" !  {message}"),
+        };
+        f.render_widget(Paragraph::new(summary).style(fg(GOLD)), status);
     }
     guide(f, app, bottom);
 }

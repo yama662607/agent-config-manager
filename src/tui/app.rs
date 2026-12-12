@@ -70,6 +70,7 @@ pub struct App {
     pub running: bool,
 
     // Skills state
+    pub(super) marked: std::collections::BTreeSet<String>,
     pub skills: Vec<SkillStatus>,
     pub selected_skill_index: usize,
     pub skill_list_state: ListState,
@@ -133,6 +134,7 @@ impl App {
             targets,
             active_tab: ActiveTab::Skills,
             running: true,
+            marked: Default::default(),
             skills: Vec::new(),
             selected_skill_index: 0,
             skill_list_state,
@@ -164,6 +166,11 @@ impl App {
                 errors.push(error.to_string());
             }
         }
+        self.marked.retain(|name| {
+            self.skills
+                .iter()
+                .any(|s| &s.name == name && s.source == "catalog")
+        });
         match get_mcp_workspace_status(&self.project_root, &self.targets) {
             Ok(status) => self.mcps = status.servers,
             Err(error) => {
@@ -202,6 +209,7 @@ impl App {
                 Some("ホームから起動しています。プロジェクト内で acm を起動してください。".into());
             return;
         }
+        self.marked.clear();
         self.is_home_scope = !self.is_home_scope;
         if self.is_home_scope {
             self.project_root = home_dir();
@@ -272,6 +280,9 @@ impl App {
     fn switch(&mut self, tab: ActiveTab) {
         self.saved[self.active_tab as usize] =
             (std::mem::take(&mut self.search_query), self.filter);
+        if tab != ActiveTab::Skills {
+            self.marked.clear();
+        }
         self.active_tab = tab;
         (self.search_query, self.filter) = std::mem::take(&mut self.saved[tab as usize]);
         self.expanded = false;
@@ -406,7 +417,7 @@ impl App {
         self.refresh_after_action();
     }
 
-    fn refresh_after_action(&mut self) {
+    pub(super) fn refresh_after_action(&mut self) {
         // A refresh failure must not hide the action's failure or partial completion.
         let action_message = self.status_message.take();
         self.refresh();
@@ -819,7 +830,7 @@ impl App {
 
     fn begin_targets(&mut self) {
         match self.rows().get(self.index()) {
-            None => return self.no_selection(),
+            None if self.marked.is_empty() => return self.no_selection(),
             Some(Row::Mcp(m)) if m.plugin.is_some() => {
                 self.status_message =
                     Some("プラグインが管理しています。3 でプラグインを開いてください。".into());
@@ -861,10 +872,16 @@ impl App {
             (_, true, Char('v')) | (_, _, PageUp) => {
                 self.target_index = self.target_index.saturating_sub(5)
             }
+            (false, false, Char('a')) if !self.marked.is_empty() => {
+                self.mark_destinations(&targets)
+            }
             (false, false, Char(' ')) => {
                 let Some(&t) = targets.get(self.target_index) else {
                     return;
                 };
+                if !self.marked.is_empty() {
+                    return self.mark_destinations(&[t]);
+                }
                 if self.unavailable(t) {
                     self.status_message = Some("この配布先はホームでのみ設定できます。".into());
                     return;
@@ -910,12 +927,22 @@ impl App {
                     Overlay::Apply => {
                         let targets = std::mem::take(&mut self.changes);
                         self.leave_targets();
-                        self.apply_changes(&targets);
+                        if self.marked.is_empty() {
+                            self.apply_changes(&targets);
+                        } else {
+                            self.distribute(&targets);
+                        }
                     }
                     Overlay::Discard => {
                         self.leave_targets();
-                        self.status_message =
-                            Some("選択を取り消しました。設定は変わっていません。".into());
+                        self.status_message = Some(
+                            if self.marked.is_empty() {
+                                "選択を取り消しました。設定は変わっていません。"
+                            } else {
+                                "配布先の選択だけを取り消しました。"
+                            }
+                            .into(),
+                        );
                         return;
                     }
                     Overlay::Remove => self.delete_selected(),
@@ -1039,6 +1066,8 @@ impl App {
                 self.search_query.clear();
                 self.filter = Filter::All;
                 self.select(0);
+            } else if !self.marked.is_empty() {
+                self.marked.clear();
             } else if key.code == Esc {
                 self.running = false;
             }
@@ -1105,6 +1134,13 @@ impl App {
             Right | Enter if doctor => {
                 self.expanded = !self.expanded;
                 self.preview_scroll = 0;
+            }
+            Char(' ' | 'a') if self.active_tab == ActiveTab::Skills && !self.expanded => {
+                self.mark_skills(key.code == Char('a'))
+            }
+            Char('d' | 'u' | 'e') if !self.marked.is_empty() => {
+                self.status_message =
+                    Some("一括配布は → で配布先へ。個別編集は選択を外してください。".into());
             }
             Right | Enter | Char(' ') if !doctor => {
                 self.expanded = false;

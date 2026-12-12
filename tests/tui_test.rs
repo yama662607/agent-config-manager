@@ -120,6 +120,22 @@ fn test_tui_full_interaction_scenarios() {
         .join("alpha-skill")
         .exists());
 
+    // In details, Emacs movement scrolls text without changing the selection.
+    press(&mut app, 'i');
+    let before = screen(&mut app, 80, 14);
+    ctrl(&mut app, 'n');
+    assert_ne!(screen(&mut app, 80, 14), before);
+    assert_eq!(app.preview_scroll, 1);
+    assert_eq!(app.selected_skill_index, 0);
+    ctrl(&mut app, 'p');
+    ctrl(&mut app, 'p');
+    assert_eq!(screen(&mut app, 80, 14), before);
+    assert_eq!(app.selected_skill_index, 0);
+    press(&mut app, 'i');
+    ctrl(&mut app, 'n');
+    assert_eq!(app.selected_skill_index, 1);
+    ctrl(&mut app, 'p');
+
     // --- Scenario 5: Preview Scrolling ('J' / 'K') ---
     assert_eq!(app.preview_scroll, 0);
     app.handle_key(make_key(KeyCode::Char('J')));

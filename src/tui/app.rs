@@ -957,6 +957,7 @@ impl App {
             return;
         }
         if key.kind == KeyEventKind::Repeat
+            && !(ctrl && matches!(key.code, Char('n' | 'p')))
             && !matches!(
                 key.code,
                 Up | Down | Left | Right | PageDown | PageUp | Char('j' | 'k' | 'J' | 'K')
@@ -999,6 +1000,14 @@ impl App {
             return;
         }
         match (ctrl, alt, key.code) {
+            (true, _, Char('n' | 'p')) if self.expanded => {
+                self.preview_scroll = if key.code == Char('n') {
+                    self.preview_scroll.saturating_add(1)
+                } else {
+                    self.preview_scroll.saturating_sub(1)
+                };
+                return;
+            }
             (_, _, Down) | (true, _, Char('n')) => return self.nav_down(),
             (_, _, Up) | (true, _, Char('p')) => return self.nav_up(),
             (true, _, Char('s' | 'r')) => {

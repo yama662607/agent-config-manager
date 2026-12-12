@@ -454,8 +454,9 @@ fn scroll_panel(
         .min(u16::MAX as usize) as u16;
     *scroll = (*scroll).min(max);
     if max > 0 {
+        let keys = if active { "Ctrl+N/P" } else { "J/K" };
         block = block.title_bottom(span(
-            format!(" J/K  {} / {} ", *scroll as usize + 1, max as usize + 1),
+            format!(" {keys}  {} / {} ", *scroll as usize + 1, max as usize + 1),
             DIM,
         ));
     }
@@ -470,7 +471,7 @@ fn guide(f: &mut Frame, app: &App, area: Rect) {
     } else if !app.pending_edit_targets.is_empty() {
         ("↑↓ 編集先を選択   Enter 編集", "Esc 戻る")
     } else if app.expanded {
-        ("J/K スクロール   ← 戻る", "↑↓ 前後の項目   ? ヘルプ")
+        ("Ctrl+N/P スクロール  ← 戻る", "↑↓ 前後の項目   ? ヘルプ")
     } else if app.editing {
         if narrow {
             ("↑↓ 選択  Space 切替", "Enter 確認   ← 戻る")
@@ -517,7 +518,7 @@ fn popup(f: &mut Frame, app: &mut App, panel: Overlay) {
                 Line::from("[x] 使用する    [ ] 使用しない    予定は確定まで未反映"),
                 heading("一覧でできること"),
                 Line::from("H  範囲を切替    Tab / Shift+Tab  種類を切替    1〜4  直接移動"),
-                Line::from("f  絞り込み   i  詳細   J/K  スクロール   !  結果"),
+                Line::from("f  絞り込み   i  詳細   Ctrl+N/P  詳細をスクロール   !  結果"),
                 Line::from("e  外部編集（保存で反映）   u  更新確認   d  一括解除確認"),
                 Line::from("診断では Space で修復確認。非表示の項目も対象です。"),
                 heading("Emacs キー"),

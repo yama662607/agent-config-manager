@@ -237,7 +237,7 @@ Unchecking a skill can delete the destination directory. Profiles sharing projec
 | Views and scope | Tab / Shift+Tab or 1–4, H switches between project and home when launched from a project |
 | Search and filter | / or Ctrl+S/R, Ctrl+S/R for next/previous match, f cycles filters. Queries and filters persist per tab. |
 | Edit query | Ctrl+B/F for characters, Alt+B/F for words, Ctrl+U/K to erase left/right, Ctrl+W to erase the previous word |
-| Inspect | i for details, J/K to scroll, ! for the result, Ctrl+L to reload |
+| Inspect | i for details, Ctrl+N/P to scroll down/up one line, J/K for five lines, ! for the result, Ctrl+L to reload |
 | Back, help and exit | Esc or Ctrl+G to go back, ? for help, q in the list to quit |
 
 For skills and plugins, u reviews updates and d reviews bulk removal. Space in diagnostics reviews repairs including hidden checks. Press e to edit externally. Saving applies edits. Use explicit commands and `--json` for automation.

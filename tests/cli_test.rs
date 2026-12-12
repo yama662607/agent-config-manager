@@ -555,17 +555,15 @@ fn overlapping_profile_selection_fails_before_mutation() {
         "home/.acm/config.toml",
         r#"
 [[profiles]]
-id = "claude-personal"
+id = "claude-work"
 provider = "claude"
-display_name = "Claude Personal"
-short_code = "cp"
-tui_key = "P"
-home_dir = "~/.shared"
+display_name = "Claude Work"
+short_code = "cw"
+home_dir = "~/.claude"
 "#,
     );
     let output = f
         .command()
-        .env("CLAUDE_CONFIG_DIR", f.home.join(".shared"))
         .args([
             "--home",
             "mcp",
@@ -574,13 +572,13 @@ home_dir = "~/.shared"
             "--command",
             "echo",
             "-t",
-            "claude,claude-personal",
+            "claude,claude-work",
         ])
         .output()
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("share the same home"));
-    assert!(!f.home.join(".shared").exists());
+    assert!(!f.home.join(".claude").exists());
     assert!(fs::read_dir(&f.catalog).unwrap().next().is_none());
 }
 
@@ -743,19 +741,17 @@ fn all_distributes_to_builtins_and_profiles() {
         "home/.acm/config.toml",
         r#"
 [[profiles]]
-id = "claude-personal"
+id = "claude-work"
 provider = "claude"
-display_name = "Claude Personal"
-short_code = "cp"
-tui_key = "P"
-home_dir = "~/.claude-personal"
+display_name = "Claude Work"
+short_code = "cw"
+home_dir = "~/.claude-work"
 [[profiles]]
-id = "codex-team"
+id = "codex-work"
 provider = "codex"
-display_name = "Codex Team"
-short_code = "xt"
-tui_key = "T"
-home_dir = "~/.codex-team"
+display_name = "Codex Work"
+short_code = "xw"
+home_dir = "~/.codex-work"
 "#,
     );
     let mut paths = vec![bin];
@@ -763,6 +759,8 @@ home_dir = "~/.codex-team"
     let output = f
         .command()
         .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("CLAUDE_CONFIG_DIR", f.home.join(".claude-work"))
+        .env("CODEX_HOME", f.home.join(".codex-work"))
         .args([
             "--home",
             "--json",
@@ -786,9 +784,9 @@ home_dir = "~/.codex-team"
     assert_eq!(report["results"].as_array().unwrap().len(), 7);
     for path in [
         ".claude.json",
-        ".claude-personal/.claude.json",
+        ".claude-work/.claude.json",
         ".codex/config.toml",
-        ".codex-team/config.toml",
+        ".codex-work/config.toml",
         ".gemini/config/mcp_config.json",
         ".grok/config.toml",
         ".dsh/cordis.patch.yml",

@@ -69,19 +69,18 @@ pub fn command_exists(command: &str, cwd: &Path) -> bool {
     }
     std::env::var_os("PATH").is_some_and(|path| {
         std::env::split_paths(&path).any(|dir| {
-            if executable(&dir.join(command)) {
-                return true;
-            }
+            let direct = executable(&dir.join(command));
             #[cfg(windows)]
             {
-                return std::env::var("PATHEXT")
-                    .unwrap_or_else(|_| ".EXE;.CMD;.BAT".into())
-                    .split(';')
-                    .any(|ext| executable(&dir.join(format!("{command}{ext}"))));
+                direct
+                    || std::env::var("PATHEXT")
+                        .unwrap_or_else(|_| ".EXE;.CMD;.BAT".into())
+                        .split(';')
+                        .any(|ext| executable(&dir.join(format!("{command}{ext}"))))
             }
             #[cfg(not(windows))]
             {
-                false
+                direct
             }
         })
     })

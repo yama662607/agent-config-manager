@@ -581,22 +581,22 @@ fn profile_native_plugins_use_separate_homes_and_records() {
         "home/.acm/config.toml",
         r#"
 [[profiles]]
-id = "claude-personal"
+id = "claude-work"
 provider = "claude"
-display_name = "Claude Personal"
+display_name = "Claude Work"
 short_code = "cp"
 tui_key = "P"
-home_dir = "~/.claude-personal"
+home_dir = "~/.claude-work"
 [[profiles]]
-id = "codex-team"
+id = "codex-work"
 provider = "codex"
-display_name = "Codex Team"
+display_name = "Codex Work"
 short_code = "xt"
 tui_key = "T"
-home_dir = "~/.codex-team"
+home_dir = "~/.codex-work"
 "#,
     );
-    output(
+    let install = command(
         &f,
         &[
             "plugin",
@@ -604,20 +604,26 @@ home_dir = "~/.codex-team"
             "probe",
             "--home",
             "-t",
-            "claude,claude-personal,codex,codex-team",
+            "claude,claude-work,codex,codex-work",
         ],
-        true,
+    )
+    .env("CLAUDE_CONFIG_DIR", f.home.join(".claude-work"))
+    .env("CODEX_HOME", f.home.join(".codex-work"))
+    .output()
+    .unwrap();
+    assert!(
+        install.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
     );
     let metadata = toml_file(&f.catalog.join("plugins-metadata.toml"));
     let installs = &metadata["plugins"]["probe"]["nativeInstallations"];
     for key in [
         "claude:home".to_string(),
-        format!(
-            "claude-personal:home:{}",
-            f.home.join(".claude-personal").display()
-        ),
+        format!("claude-work:home:{}", f.home.join(".claude-work").display()),
         "codex:home".to_string(),
-        format!("codex-team:home:{}", f.home.join(".codex-team").display()),
+        format!("codex-work:home:{}", f.home.join(".codex-work").display()),
     ] {
         assert!(installs.get(&key).is_some(), "missing {key}: {installs}");
     }
@@ -628,23 +634,23 @@ home_dir = "~/.codex-team"
         .collect();
     assert!(calls
         .iter()
-        .any(|v| v[0] == "claude" && v[1] == f.home.join(".claude-personal").to_str().unwrap()));
+        .any(|v| v[0] == "claude" && v[1] == f.home.join(".claude-work").to_str().unwrap()));
     assert!(calls
         .iter()
-        .any(|v| v[0] == "codex" && v[2] == f.home.join(".codex-team").to_str().unwrap()));
+        .any(|v| v[0] == "codex" && v[2] == f.home.join(".codex-work").to_str().unwrap()));
     assert!(calls.iter().any(|v| v[0] == "claude" && v[1].is_null()));
     assert!(calls.iter().any(|v| v[0] == "codex" && v[2].is_null()));
     let config_path = f.home.join(".acm/config.toml");
     let config = fs::read_to_string(&config_path)
         .unwrap()
-        .replace("~/.codex-team", "~/.codex-other");
+        .replace("~/.codex-work", "~/.codex-other");
     fs::write(config_path, config).unwrap();
     let status = output(
         &f,
-        &["plugin", "show", "probe", "--home", "-t", "codex-team"],
+        &["plugin", "show", "probe", "--home", "-t", "codex-work"],
         true,
     );
-    assert_eq!(status["plugin"]["placement"]["codex-team"], "missing");
+    assert_eq!(status["plugin"]["placement"]["codex-work"], "missing");
 }
 
 #[cfg(unix)]

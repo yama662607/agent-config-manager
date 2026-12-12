@@ -141,17 +141,15 @@ pub fn bounded_provider_command(
     if let Some(operation) = args.first() {
         validate_provider_paths(target, operation)?;
     }
-    let override_dir = match target {
-        TargetName::Profile(instance) => Some(instance.home_dir.clone()),
-        _ => crate::paths::provider_home_override(target),
-    };
-    if let Some(path) = override_dir {
-        let variable = match target.provider() {
-            TargetName::Claude => "CLAUDE_CONFIG_DIR",
-            TargetName::Codex => "CODEX_HOME",
-            _ => unreachable!(),
+    if let Some(variable) = crate::paths::provider_home_env(target) {
+        let override_dir = match target {
+            TargetName::Profile(instance) => Some(instance.home_dir.clone()),
+            _ => crate::paths::provider_home_override(target),
         };
-        command.env(variable, path);
+        match override_dir {
+            Some(path) => command.env(variable, path),
+            None => command.env_remove(variable),
+        };
     }
     command
         .args(args)

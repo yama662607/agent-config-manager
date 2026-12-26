@@ -46,62 +46,10 @@ pub fn validate_plugin_id(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn metadata_path() -> PathBuf {
-    get_catalog_dir().join("plugins-metadata.toml")
-}
-pub fn plugin_metadata(id: &str) -> anyhow::Result<Value> {
-    validate_plugin_id(id)?;
-    let metadata = read_value(&metadata_path())?;
-    let Some(plugins) = metadata.get("plugins") else {
-        return Ok(json!({}));
-    };
-    let plugins = plugins
-        .as_object()
-        .context("Plugin metadata plugins must be an object")?;
-    let value = plugins.get(id).cloned().unwrap_or_else(|| json!({}));
-    validate_plugin_metadata_value(&value)?;
-    Ok(value)
-}
-fn validate_plugin_metadata_value(value: &Value) -> anyhow::Result<()> {
-    value
-        .as_object()
-        .context("Plugin metadata entry must be an object")?;
-    if let Some(installations) = value.get("nativeInstallations") {
-        for installation in installations
-            .as_object()
-            .context("nativeInstallations must be an object")?
-            .values()
-        {
-            let installation = installation
-                .as_object()
-                .context("Native installation record must be an object")?;
-            for field in ["enabled", "activationPending"] {
-                if installation
-                    .get(field)
-                    .is_some_and(|value| !value.is_boolean())
-                {
-                    bail!("Native installation {field} must be a boolean");
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn update_metadata<T>(
-    id: &str,
-    update: impl FnOnce(&mut Value) -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    update_value(&metadata_path(), |value| {
-        let entry = object_at(value, "plugins")?
-            .entry(id)
-            .or_insert_with(|| json!({}));
-        entry
-            .as_object()
-            .context("Plugin metadata entry must be an object")?;
-        update(entry)
-    })
-}
+mod metadata;
+pub(crate) use metadata::{installation_key, update_metadata, NativeInstallation};
+pub(crate) use metadata::{load_plugin_metadata, PluginMetadata};
+pub use metadata::{metadata_path, plugin_metadata};
 
 pub fn parse_plugin_dir<P: AsRef<Path>>(dir: P) -> anyhow::Result<ParsedPluginInfo> {
     let dir = dir.as_ref();
@@ -219,28 +167,26 @@ pub fn digest_plugin(dir: &Path) -> anyhow::Result<String> {
 
 fn register_source(id: &str, source: &Path, info: &ParsedPluginInfo) -> anyhow::Result<()> {
     let digest = digest_plugin(source)?;
-    update_metadata(id, |entry| {
-        entry["name"] = json!(id);
-        entry["version"] = json!(info.version);
-        entry["description"] = json!(info.description);
-        entry["sourceName"] = json!(info.name);
+    metadata::update_source(id, |entry| {
+        entry.name = Some(json!(id));
+        entry.version = Some(json!(info.version));
+        entry.description = Some(json!(info.description));
+        entry.source_name = Some(json!(info.name));
         let (app, version) = crate::core::discovery::source_origin(source);
         if let Some(app) = app {
-            entry["sourceApp"] = json!(app);
+            entry.source_app = Some(json!(app));
         }
         if let Some(version) = version {
-            entry["sourceAppVersion"] = json!(version);
+            entry.source_app_version = Some(json!(version));
         }
-        entry["sourcePath"] = json!(format_home_path(source));
-        entry["sourceDigest"] = json!(digest);
-        entry["skills"] = json!(info.skills);
-        entry["mcps"] = json!(info.mcp_servers.keys().collect::<Vec<_>>());
-        entry
-            .as_object_mut()
-            .unwrap()
-            .entry("installedAt")
-            .or_insert_with(|| json!(chrono::Utc::now().to_rfc3339()));
-        entry["updatedAt"] = json!(chrono::Utc::now().to_rfc3339());
+        entry.source_path = Some(json!(format_home_path(source)));
+        entry.source_digest = Some(json!(digest));
+        entry.skills = Some(json!(info.skills));
+        entry.mcps = Some(json!(info.mcp_servers.keys().collect::<Vec<_>>()));
+        if entry.installed_at.is_none() {
+            entry.installed_at = Some(json!(chrono::Utc::now().to_rfc3339()));
+        }
+        entry.updated_at = Some(json!(chrono::Utc::now().to_rfc3339()));
         Ok(())
     })
 }
@@ -367,7 +313,7 @@ pub fn catalog_plugin_ids() -> anyhow::Result<Vec<String>> {
 pub fn assemble_plugin(id: &str, destination: &Path) -> anyhow::Result<Value> {
     validate_plugin_id(id)?;
     let source = get_catalog_plugin_dir(id);
-    let metadata = plugin_metadata(id)?;
+    let metadata = load_plugin_metadata(id)?;
     let info = parse_plugin_dir(&source)?;
     let mut manifest = info.manifest;
     manifest["name"] = json!(id);
@@ -382,7 +328,7 @@ pub fn assemble_plugin(id: &str, destination: &Path) -> anyhow::Result<Value> {
     }
     replace_directory(destination, |stage| {
         copy_dir_recursive(&source, stage)?;
-        if let Some(skills) = metadata.get("skills").and_then(Value::as_array) {
+        if let Some(skills) = metadata.source.skills.as_ref().and_then(Value::as_array) {
             for skill in skills {
                 let id = skill
                     .as_str()
@@ -470,34 +416,6 @@ fn validate_scope(root: &Path, targets: &[TargetName]) -> anyhow::Result<()> {
         bail!("Native plugins for Codex, Antigravity, Grok and DeepSeek use home scope; use --home, or distribute individual skills/MCPs to a project");
     }
     Ok(())
-}
-
-pub(crate) fn installation_key(root: &Path, target: TargetName) -> String {
-    if !target.spec().supports_project_plugins || is_home_scope(root) {
-        if let TargetName::Profile(instance) = target {
-            return format!("{target}:home:{}", instance.home_dir.display());
-        }
-        let default_dir = target
-            .spec()
-            .relocatable_home
-            .map(|home| crate::paths::home_dir().join(home.default_dir));
-        match crate::paths::provider_home_override(target) {
-            Some(dir) if Some(&dir) != default_dir.as_ref() => {
-                format!("{target}:home:{}", dir.display())
-            }
-            _ => format!("{target}:home"),
-        }
-    } else {
-        format!("{target}:{}", root.display())
-    }
-}
-
-/// Legacy records have no profile or alternate-home identity; they describe only
-/// the historical built-in home and must never be attributed to another account.
-pub(crate) fn legacy_home_applies(root: &Path, target: TargetName) -> bool {
-    is_home_scope(root)
-        && !matches!(target, TargetName::Profile(_))
-        && installation_key(root, target) == format!("{target}:home")
 }
 
 pub(crate) fn native_operation_lock(id: &str) -> anyhow::Result<crate::storage::FileLock> {
@@ -621,27 +539,11 @@ fn plugin_install_unlocked(
                 }
             }
             update_metadata(id, |entry| {
-                let installation = object_at(entry, "nativeInstallations")?
+                entry
+                    .installations_mut()
                     .entry(installation_key(root, target))
-                    .or_insert_with(|| json!({}));
-                let installation = installation
-                    .as_object_mut()
-                    .context("Invalid native installation record")?;
-                installation.insert("target".into(), json!(target));
-                installation.insert("root".into(), json!(format_home_path(root)));
-                installation
-                    .entry("installedAt")
-                    .or_insert_with(|| json!(chrono::Utc::now().to_rfc3339()));
-                installation.insert("activationPending".into(), json!(true));
-                for field in [
-                    "deployedDigest",
-                    "enabled",
-                    "verifiedAt",
-                    "verificationState",
-                    "verifiedEnabledKnown",
-                ] {
-                    installation.remove(field);
-                }
+                    .or_default()
+                    .begin_install(target, root);
                 Ok(())
             })
             .context("Provider installed the plugin but ACM could not record the installation")?;
@@ -652,15 +554,13 @@ fn plugin_install_unlocked(
                 )?;
             }
             update_metadata(id, |entry| {
-                let installation = object_at(entry, "nativeInstallations")?
+                let installation = entry
+                    .installations_mut()
                     .get_mut(&installation_key(root, target))
                     .context("Installation record disappeared during activation")?;
-                installation["deployedDigest"] = json!(digest);
-                installation["enabled"] = json!(true);
-                installation
-                    .as_object_mut()
-                    .context("Invalid installation record")?
-                    .remove("activationPending");
+                installation.deployed_digest = Some(json!(digest));
+                installation.enabled = Some(true);
+                installation.activation_pending = None;
                 Ok(())
             })?;
             Ok(json!({"id":id,"installed":true}))
@@ -675,21 +575,12 @@ pub fn plugin_remove(root: &Path, id: &str, targets: &[TargetName]) -> anyhow::R
     validate_plugin_id(id)?;
     validate_scope(root, targets)?;
     let _lock = native_operation_lock(id)?;
-    let metadata = plugin_metadata(id)?;
+    let metadata = load_plugin_metadata(id)?;
     let mut report = super::operations::OperationReport::new("plugin.remove", id);
     for &target in targets {
         let result = (|| {
             let key = installation_key(root, target);
-            let recorded = metadata
-                .get("nativeInstallations")
-                .and_then(|v| v.get(&key))
-                .is_some();
-            let legacy = legacy_home_applies(root, target)
-                && metadata
-                    .get("installedFor")
-                    .and_then(Value::as_array)
-                    .is_some_and(|values| values.contains(&json!(target)));
-            if !recorded && !legacy {
+            if !metadata.recorded(root, target, &key) {
                 return Ok(json!({"id":id,"installed":false,"skipped":true}));
             }
             let args = match target.provider() {
@@ -728,14 +619,9 @@ pub fn plugin_remove(root: &Path, id: &str, targets: &[TargetName]) -> anyhow::R
             };
             provider_command(target, root, &args)?;
             update_metadata(id, |entry| {
-                object_at(entry, "nativeInstallations")?.remove(&key);
-                if legacy_home_applies(root, target) {
-                    if let Some(values) =
-                        entry.get_mut("installedFor").and_then(Value::as_array_mut)
-                    {
-                        values.retain(|v| v != &json!(target));
-                    }
-                }
+                // Explicit removal historically writes an empty installation table for legacy records.
+                entry.installations_mut();
+                entry.forget(root, target, &key);
                 Ok(())
             })
             .context(
@@ -749,16 +635,8 @@ pub fn plugin_remove(root: &Path, id: &str, targets: &[TargetName]) -> anyhow::R
     Ok(())
 }
 
-fn ensure_not_installed(id: &str, metadata: &Value, action: &str) -> anyhow::Result<()> {
-    if metadata
-        .get("nativeInstallations")
-        .and_then(Value::as_object)
-        .is_some_and(|v| !v.is_empty())
-        || metadata
-            .get("installedFor")
-            .and_then(Value::as_array)
-            .is_some_and(|v| !v.is_empty())
-    {
+fn ensure_not_installed(id: &str, metadata: &PluginMetadata, action: &str) -> anyhow::Result<()> {
+    if metadata.has_installations() {
         bail!("Uninstall {id} from its providers before {action}");
     }
     Ok(())
@@ -766,7 +644,7 @@ fn ensure_not_installed(id: &str, metadata: &Value, action: &str) -> anyhow::Res
 
 pub fn plugin_unlink_from_catalog(id: &str) -> anyhow::Result<()> {
     let _lock = native_operation_lock(id)?;
-    let metadata = plugin_metadata(id)?;
+    let metadata = load_plugin_metadata(id)?;
     ensure_not_installed(id, &metadata, "unlinking it")?;
     let dir = get_catalog_plugin_dir(id);
     if !fs::symlink_metadata(&dir)?.file_type().is_symlink() {
@@ -784,7 +662,7 @@ pub fn get_plugin_status(
     id: &str,
     targets: &[TargetName],
 ) -> anyhow::Result<PluginStatus> {
-    let metadata = plugin_metadata(id)?;
+    let metadata = load_plugin_metadata(id)?;
     plugin_status(root, id, targets, &metadata)
 }
 
@@ -792,10 +670,10 @@ fn plugin_status(
     root: &Path,
     id: &str,
     targets: &[TargetName],
-    metadata: &Value,
+    metadata: &PluginMetadata,
 ) -> anyhow::Result<PluginStatus> {
     validate_plugin_id(id)?;
-    validate_plugin_metadata_value(metadata)?;
+
     let dir = get_catalog_plugin_dir(id);
     let info = if dir.is_dir() {
         Some(parse_plugin_dir(&dir)?)
@@ -807,40 +685,16 @@ fn plugin_status(
     let mut enabled = false;
     for &target in targets {
         let key = installation_key(root, target);
-        let native = metadata
-            .get("nativeInstallations")
-            .and_then(|v| v.get(&key))
-            .is_some();
-        let legacy = legacy_home_applies(root, target)
-            && metadata
-                .get("installedFor")
-                .and_then(Value::as_array)
-                .is_some_and(|a| a.contains(&json!(target)));
         let state = if info.is_none() {
             PluginPlacementState::Broken
-        } else if native || legacy {
+        } else if metadata.recorded(root, target, &key) {
             installed.push(target);
-            if metadata
-                .get("nativeInstallations")
-                .and_then(|v| v.get(&key))
-                .and_then(|v| v.get("enabled"))
-                .and_then(Value::as_bool)
-                == Some(false)
-            {
+            let installation = metadata.installation(&key);
+            if installation.and_then(|i| i.enabled) == Some(false) {
                 PluginPlacementState::Disabled
             } else {
-                let installation = metadata
-                    .get("nativeInstallations")
-                    .and_then(|v| v.get(&key));
-                let recorded_enabled = installation
-                    .and_then(|v| v.get("enabled"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or_else(|| installation.is_none_or(|v| v.get("verifiedAt").is_none()));
-                enabled |= recorded_enabled
-                    && installation
-                        .and_then(|v| v.get("activationPending"))
-                        .and_then(Value::as_bool)
-                        != Some(true);
+                enabled |= installation
+                    .is_none_or(|i| i.recorded_enabled() && i.activation_pending != Some(true));
                 PluginPlacementState::NativeLinked
             }
         } else {
@@ -849,7 +703,7 @@ fn plugin_status(
         placement.insert(target, state);
     }
     let mut skills = info.as_ref().map(|i| i.skills.clone()).unwrap_or_default();
-    if let Some(legacy) = metadata.get("skills").and_then(Value::as_array) {
+    if let Some(legacy) = metadata.source.skills.as_ref().and_then(Value::as_array) {
         for id in legacy.iter().filter_map(Value::as_str) {
             if !skills.iter().any(|s| s == id) {
                 skills.push(id.to_owned());
@@ -876,7 +730,9 @@ fn plugin_status(
             .map(|i| i.mcp_servers.keys().cloned().collect())
             .unwrap_or_default(),
         source_path: metadata
-            .get("sourcePath")
+            .source
+            .source_path
+            .as_ref()
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| format_home_path(&dir)),
@@ -895,10 +751,12 @@ pub fn get_plugin_workspace_status(
                 root,
                 id,
                 targets,
-                metadata
+                &metadata
                     .get("plugins")
                     .and_then(|v| v.get(id))
-                    .unwrap_or(&json!({})),
+                    .map(PluginMetadata::parse)
+                    .transpose()?
+                    .unwrap_or_default(),
             )
         })
         .collect::<anyhow::Result<_>>()?;
@@ -911,16 +769,16 @@ pub fn get_plugin_workspace_status(
 }
 
 pub fn resolve_plugin_source(id: &str) -> anyhow::Result<PathBuf> {
-    let metadata = plugin_metadata(id)?;
-    let recorded = match metadata.get("sourcePath") {
+    let metadata = load_plugin_metadata(id)?;
+    let recorded = match metadata.source.source_path.as_ref() {
         None | Some(Value::Null) => None,
         Some(Value::String(path)) if !path.is_empty() => Some(expand_home(path)),
-        Some(_) => bail!("Invalid sourcePath provenance for plugin {id}"),
+        _ => bail!("Invalid sourcePath provenance for plugin {id}"),
     };
-    let app = match metadata.get("sourceApp") {
+    let app = match metadata.source.source_app.as_ref() {
         None | Some(Value::Null) => None,
         Some(Value::String(name)) if !name.is_empty() => Some(name.as_str()),
-        Some(_) => bail!("Invalid sourceApp provenance for plugin {id}"),
+        _ => bail!("Invalid sourceApp provenance for plugin {id}"),
     };
     let catalog = get_catalog_plugin_dir(id);
     // A shared manifest name is not evidence that two local sources have the same owner.
@@ -934,7 +792,9 @@ pub fn resolve_plugin_source(id: &str) -> anyhow::Result<PathBuf> {
         };
     }
     let original_name = metadata
-        .get("sourceName")
+        .source
+        .source_name
+        .as_ref()
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or_else(|| parse_plugin_dir(&catalog).ok().map(|p| p.name))
@@ -963,7 +823,7 @@ pub fn resolve_plugin_source(id: &str) -> anyhow::Result<PathBuf> {
     if let Some(candidate) = candidates.pop() {
         return Ok(candidate.source_path);
     }
-    recorded.filter(|p| p.is_dir()).or_else(|| if metadata.get("sourcePath").is_none() { catalog.canonicalize().ok() } else { None })
+    recorded.filter(|p| p.is_dir()).or_else(|| if metadata.source.source_path.is_none() { catalog.canonicalize().ok() } else { None })
         .with_context(|| format!("Plugin source missing for {id}; use plugin discover or plugin import <new path> --as {id} --force"))
 }
 
@@ -1009,7 +869,7 @@ pub fn plugin_update_options(
         Some(native_operation_lock(id)?)
     };
     let status = get_plugin_status(root, id, targets)?;
-    let metadata = plugin_metadata(id)?;
+    let metadata = load_plugin_metadata(id)?;
     let catalog = get_catalog_plugin_dir(id);
     let source = resolve_plugin_source(id)?;
     if !dry_run {
@@ -1032,19 +892,31 @@ pub fn plugin_update_options(
     let info = parse_plugin_dir(&source)?;
     let candidate = app_version.as_deref().unwrap_or(&info.version);
     let recorded = metadata
-        .get("sourceAppVersion")
-        .or_else(|| metadata.get("version"))
+        .source
+        .source_app_version
+        .as_ref()
+        .or(metadata.source.version.as_ref())
         .and_then(Value::as_str)
         .unwrap_or_default();
     if !force && older(candidate, recorded) {
         bail!("Source version {candidate} is older than recorded {recorded}; use --force to allow a downgrade");
     }
     let digest = digest_plugin(&source)?;
-    let source_updated = metadata.get("sourceDigest").and_then(Value::as_str) != Some(&digest)
-        || metadata.get("sourcePath").and_then(Value::as_str)
+    let source_updated = metadata
+        .source
+        .source_digest
+        .as_ref()
+        .and_then(Value::as_str)
+        != Some(&digest)
+        || metadata.source.source_path.as_ref().and_then(Value::as_str)
             != Some(format_home_path(&source).as_str())
         || app_version.as_deref().is_some_and(|version| {
-            metadata.get("sourceAppVersion").and_then(Value::as_str) != Some(version)
+            metadata
+                .source
+                .source_app_version
+                .as_ref()
+                .and_then(Value::as_str)
+                != Some(version)
         });
     if source_updated && !dry_run {
         if !fs::symlink_metadata(&catalog).is_ok_and(|m| m.file_type().is_symlink())
@@ -1064,24 +936,13 @@ pub fn plugin_update_options(
         .targets
         .into_iter()
         .filter(|&target| {
-            let installation = metadata
-                .get("nativeInstallations")
-                .and_then(|v| v.get(installation_key(root, target)));
-            // Unknown observations are not new activation requests. Preserve disabled state,
-            // while permitting a retry of a previously requested but incomplete activation.
-            let active = installation
-                .and_then(|v| v.get("enabled"))
-                .and_then(Value::as_bool)
-                .unwrap_or_else(|| installation.is_none_or(|v| v.get("verifiedAt").is_none()));
-            let activation_pending = installation
-                .and_then(|v| v.get("activationPending"))
-                .and_then(Value::as_bool)
-                == Some(true);
-            (active || activation_pending)
-                && installation
-                    .and_then(|v| v.get("deployedDigest"))
-                    .and_then(Value::as_str)
-                    != Some(deployment_digest.as_str())
+            let installation = metadata.installation(&installation_key(root, target));
+            // Retry pending activation but do not activate an unknown or disabled installation.
+            installation.is_none_or(|i| {
+                (i.recorded_enabled() || i.activation_pending == Some(true))
+                    && i.deployed_digest.as_ref().and_then(Value::as_str)
+                        != Some(deployment_digest.as_str())
+            })
         })
         .collect();
     if !dry_run && !pending.is_empty() {
@@ -1106,9 +967,11 @@ pub fn plugin_update_options(
 pub fn plugin_repair(apply: bool) -> anyhow::Result<Value> {
     let mut reports = Vec::new();
     for id in catalog_plugin_ids()? {
-        let metadata = plugin_metadata(&id)?;
+        let metadata = load_plugin_metadata(&id)?;
         let Some(source) = metadata
-            .get("sourcePath")
+            .source
+            .source_path
+            .as_ref()
             .and_then(Value::as_str)
             .map(expand_home)
             .filter(|p| p.is_dir())
@@ -1116,7 +979,7 @@ pub fn plugin_repair(apply: bool) -> anyhow::Result<Value> {
             continue;
         };
         let mut pairs = vec![(source.clone(), get_catalog_plugin_dir(&id))];
-        if let Some(skills) = metadata.get("skills").and_then(Value::as_array) {
+        if let Some(skills) = metadata.source.skills.as_ref().and_then(Value::as_array) {
             for skill in skills.iter().filter_map(Value::as_str) {
                 validate_id(skill)?;
                 pairs.push((
@@ -1148,13 +1011,13 @@ pub fn plugin_repair(apply: bool) -> anyhow::Result<Value> {
 
 pub fn plugin_remove_from_catalog(id: &str) -> anyhow::Result<()> {
     let _lock = native_operation_lock(id)?;
-    let metadata = plugin_metadata(id)?;
+    let metadata = load_plugin_metadata(id)?;
     ensure_not_installed(id, &metadata, "removing it from the catalog")?;
     let directory = get_catalog_plugin_dir(id);
     if fs::symlink_metadata(&directory).is_err() {
         bail!(ErrorCode::NotFound.says(format!("Catalog plugin {id} not found")));
     }
-    if let Some(skills) = metadata.get("skills").and_then(Value::as_array) {
+    if let Some(skills) = metadata.source.skills.as_ref().and_then(Value::as_array) {
         for skill in skills.iter().filter_map(Value::as_str) {
             validate_id(skill)?;
             let path = get_catalog_skill_dir(skill);

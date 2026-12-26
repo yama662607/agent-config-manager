@@ -424,7 +424,7 @@ pub fn mcp_update(
             Err(error) => {
                 retry_targets.insert(target.to_string());
                 retry_resources.insert(name.clone());
-                results.push(serde_json::json!({"target":target,"resource":name,"status":"failed","error":{"code":crate::core::operations::error_code(&error),"message":crate::core::operations::redact_text(&format!("{error:#}"))}}));
+                results.push(serde_json::json!({"target":target,"resource":name,"status":"failed","error":{"code":crate::core::operations::error_code(&error),"message":crate::core::redact::redact_text(&format!("{error:#}"))}}));
             }
         }
     }

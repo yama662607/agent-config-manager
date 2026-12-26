@@ -1,10 +1,11 @@
 //! Explicit, bounded observation of native plugin state. Observations never activate plugins.
-use super::operations::{redact_text, OperationFailure};
+use super::operations::OperationFailure;
 use super::plugin::{
     catalog_plugin_ids, installation_key, legacy_home_applies, native_operation_lock,
     parse_plugin_dir, plugin_metadata, update_metadata, validate_plugin_id, MARKETPLACE,
 };
 use super::process::{run_bounded, Limits};
+use super::redact::redact_text;
 use crate::paths::{
     expand_home, format_home_path, get_catalog_dir, get_catalog_plugin_dir, is_home_scope,
     read_acm_config,

@@ -1,6 +1,6 @@
-use crate::paths::{get_catalog_skill_dir, get_skill_path, get_state_dir, is_home_scope};
-use crate::types::{SkillPlacement, SkillPlacementState, TargetName};
-use sha2::{Digest, Sha256};
+use crate::core::payload::{file_digests, is_payload};
+use crate::paths::{get_skill_path, get_state_dir, is_home_scope};
+use crate::types::{SkillPlacementState, TargetName};
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -19,100 +19,32 @@ pub fn default_placement_mode<P: AsRef<Path>>(project_root: P) -> SkillPlacement
     }
 }
 
-/// Compute SHA256 digest of a skill directory
-pub fn digest_skill_dir<P: AsRef<Path>>(dir: P) -> Option<String> {
-    let dir_path = dir.as_ref();
-    if !dir_path.exists() || !dir_path.is_dir() {
-        return None;
-    }
-
-    let mut files = Vec::new();
-    for entry in WalkDir::new(dir_path).follow_links(true) {
-        let entry = entry.ok()?;
-        if entry.file_type().is_file() {
-            files.push(entry.into_path());
-        }
-    }
-    files.sort();
-
-    let mut hasher = Sha256::new();
-    for file in files {
-        if let Ok(rel_path) = file.strip_prefix(dir_path) {
-            hasher.update(rel_path.to_string_lossy().as_bytes());
-            hasher.update(b"\0");
-            hasher.update(fs::read(&file).ok()?);
-            hasher.update(b"\0");
-        }
-    }
-
-    Some(format!("{:x}", hasher.finalize()))
-}
-
-/// Inspect placement state of a skill in a target
-pub fn inspect_skill_placement<P: AsRef<Path>>(
-    project_root: P,
+/// How a skill is placed in a target. Fails when a copy cannot be compared with its source.
+pub fn inspect_skill_placement(
+    project_root: &Path,
     target: TargetName,
     skill_id: &str,
-    catalog_dir: Option<&Path>,
-) -> SkillPlacement {
+    source_dir: Option<&Path>,
+) -> anyhow::Result<SkillPlacementState> {
     let skill_path = get_skill_path(project_root, target, skill_id);
-
-    let meta = match fs::symlink_metadata(&skill_path) {
-        Ok(m) => m,
-        Err(_) => {
-            return SkillPlacement {
-                state: SkillPlacementState::Missing,
-                path: skill_path.display().to_string(),
-                link_target: None,
-                digest: None,
-                source_digest: None,
-            };
-        }
+    let Ok(meta) = fs::symlink_metadata(&skill_path) else {
+        return Ok(SkillPlacementState::Missing);
     };
-
     if meta.file_type().is_symlink() {
-        let link_target = fs::read_link(&skill_path)
-            .ok()
-            .map(|p| p.display().to_string());
-        let is_broken = fs::metadata(&skill_path).is_err();
-
-        return SkillPlacement {
-            state: if is_broken {
-                SkillPlacementState::BrokenLink
-            } else {
-                SkillPlacementState::Linked
-            },
-            path: skill_path.display().to_string(),
-            link_target,
-            digest: None,
-            source_digest: None,
-        };
+        return Ok(if fs::metadata(&skill_path).is_err() {
+            SkillPlacementState::BrokenLink
+        } else {
+            SkillPlacementState::Linked
+        });
     }
-
-    let dest_digest = digest_skill_dir(&skill_path);
-
-    let source_dir = catalog_dir
-        .map(PathBuf::from)
-        .unwrap_or_else(|| get_catalog_skill_dir(skill_id));
-    let source_digest = if source_dir.exists() {
-        digest_skill_dir(&source_dir)
+    let Some(source) = source_dir.filter(|dir| meta.is_dir() && dir.is_dir()) else {
+        return Ok(SkillPlacementState::Unlinked);
+    };
+    Ok(if file_digests(&skill_path)? == file_digests(source)? {
+        SkillPlacementState::CopyCurrent
     } else {
-        None
-    };
-
-    let state = match (&dest_digest, &source_digest) {
-        (Some(d1), Some(d2)) if d1 == d2 => SkillPlacementState::CopyCurrent,
-        (Some(_), Some(_)) => SkillPlacementState::CopyStale,
-        _ => SkillPlacementState::Unlinked,
-    };
-
-    SkillPlacement {
-        state,
-        path: skill_path.display().to_string(),
-        link_target: None,
-        digest: dest_digest,
-        source_digest,
-    }
+        SkillPlacementState::CopyStale
+    })
 }
 
 /// Prefer `~/.acm/skills` when it resolves to this source, even if the catalog is configured
@@ -219,11 +151,7 @@ pub fn copy_dir_recursive<P: AsRef<Path>, Q: AsRef<Path>>(src: P, dst: Q) -> any
     let entries = WalkDir::new(src)
         .follow_links(true)
         .into_iter()
-        .filter_entry(|entry| {
-            ![".git", ".DS_Store"]
-                .iter()
-                .any(|name| entry.file_name() == *name)
-        });
+        .filter_entry(is_payload);
     let mut directory_permissions = Vec::new();
     for entry in entries {
         let entry = entry?;

@@ -1,5 +1,6 @@
 use agent_config_manager::cli::{run_cli, Cli};
-use agent_config_manager::core::operations::{error_code, redact_text, OperationFailure};
+use agent_config_manager::core::operations::{error_code, OperationFailure};
+use agent_config_manager::core::redact::redact_text;
 use clap::Parser;
 use serde_json::json;
 

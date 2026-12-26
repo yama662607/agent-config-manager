@@ -525,7 +525,7 @@ fn preview_source(
     if register {
         let destination = get_catalog_skill_dir(id);
         let same = destination.canonicalize().ok() == source.canonicalize().ok();
-        targets.push(json!({"target":"catalog","skill":id,"path":destination,"action":if same {"unchanged"} else {"import"},"blocked":fs::symlink_metadata(&destination).is_ok() && !same && !force,"changes":crate::core::change_preview::directory_changes(Some(&destination),Some(source))?}));
+        targets.push(json!({"target":"catalog","skill":id,"path":destination,"action":if same {"unchanged"} else {"import"},"blocked":fs::symlink_metadata(&destination).is_ok() && !same && !force,"changes":crate::core::payload::directory_changes(Some(&destination),Some(source))?}));
     }
     Ok(
         json!({"ok":true,"dryRun":true,"operation":"skill.import","blocked":targets.iter().any(|target|target["blocked"]==true),"targets":targets}),

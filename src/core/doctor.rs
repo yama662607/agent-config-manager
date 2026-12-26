@@ -1,5 +1,6 @@
 use crate::adapters::{get_mcp_servers, validate_recipe};
 use crate::catalog::store::load_catalog;
+use crate::core::placement::inspect_skill_placement;
 use crate::paths::*;
 use crate::types::TargetName;
 use serde::{Deserialize, Serialize};
@@ -141,17 +142,22 @@ pub fn run_doctor<P: AsRef<Path>>(
 ) -> anyhow::Result<DiagnosticReport> {
     let root = project_root.as_ref();
     let mut report = DiagnosticReport::default();
+    let mut catalog_skills: Vec<String> = Vec::new();
     match load_catalog() {
-        Ok(cat) => report.add(
-            "Catalog",
-            format!(
-                "Loaded {} MCPs and {} skills",
-                cat.mcps.len(),
-                cat.skills.len()
-            ),
-            CheckStatus::Pass,
-            Some(get_catalog_dir().display().to_string()),
-        ),
+        Ok(cat) => {
+            report.add(
+                "Catalog",
+                format!(
+                    "Loaded {} MCPs and {} skills",
+                    cat.mcps.len(),
+                    cat.skills.len()
+                ),
+                CheckStatus::Pass,
+                Some(get_catalog_dir().display().to_string()),
+            );
+            catalog_skills.extend(cat.skills.into_keys());
+            catalog_skills.sort();
+        }
         Err(e) => report.add(
             "Catalog",
             "Cannot load catalog",
@@ -265,6 +271,17 @@ pub fn run_doctor<P: AsRef<Path>>(
             }
         }
         links(&mut report, &get_agent_skills_dir(root, target), fix, false)?;
+        for skill in &catalog_skills {
+            let source = get_catalog_skill_dir(skill);
+            if let Err(error) = inspect_skill_placement(root, target, skill, Some(&source)) {
+                report.add(
+                    "Skills",
+                    format!("{target}/{skill}: cannot compare the copy with the catalog"),
+                    CheckStatus::Error,
+                    Some(format!("{error:#}")),
+                );
+            }
+        }
         if let Some(dir) = get_agent_plugins_dir(root, target) {
             links(&mut report, &dir, fix, false)?;
         }

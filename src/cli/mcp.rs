@@ -231,7 +231,7 @@ fn provider_scope(ctx: &ContextOptions) -> anyhow::Result<()> {
 }
 
 fn preview(ctx: &ContextOptions, command: &McpSubcommands) -> anyhow::Result<()> {
-    use crate::core::operations::redact_value;
+    use crate::core::redact::redact_value;
     let action = match command {
         McpSubcommands::Add(_) => "add",
         McpSubcommands::Edit { .. } => "edit",

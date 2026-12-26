@@ -1,13 +1,14 @@
-pub mod change_preview;
 pub mod discovery;
 pub mod doctor;
 pub mod mcp;
 pub mod operations;
+pub mod payload;
 pub mod placement;
 pub mod plugin;
 pub mod plugin_verification;
 pub mod process;
 pub mod publish;
+pub mod redact;
 pub mod skill;
 pub mod skill_history;
 pub mod skill_source;

@@ -1,5 +1,5 @@
 mod common;
-use agent_config_manager::core::operations::{redact_text, redact_value};
+use agent_config_manager::core::redact::{redact_text, redact_value};
 use common::*;
 use serde_json::{json, Value};
 use std::fs;

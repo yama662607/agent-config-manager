@@ -296,7 +296,7 @@ fn claude_command(target: TargetName, args: &[String]) -> anyhow::Result<()> {
         .map_err(|error| {
             anyhow::anyhow!(
                 "claude mcp failed: {}",
-                crate::core::operations::redact_command_output(&format!("{error:#}"), args)
+                crate::core::redact::redact_command_output(&format!("{error:#}"), args)
             )
         })
 }

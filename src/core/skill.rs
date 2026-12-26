@@ -114,8 +114,10 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
                         None
                     };
 
+                    // One unreadable copy must not hide the other skills; doctor reports the cause.
                     let placement =
-                        inspect_skill_placement(root, target, &name, cat_dir.as_deref());
+                        inspect_skill_placement(root, target, &name, cat_dir.as_deref())
+                            .unwrap_or(SkillPlacementState::Unlinked);
 
                     let status = skill_map
                         .entry(name.clone())
@@ -131,15 +133,15 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
                             placement: HashMap::new(),
                         });
 
-                    if placement.state != SkillPlacementState::Missing
-                        && placement.state != SkillPlacementState::BrokenLink
+                    if placement != SkillPlacementState::Missing
+                        && placement != SkillPlacementState::BrokenLink
                     {
                         status.enabled = true;
                         if !status.targets.contains(&target) {
                             status.targets.push(target);
                         }
                     }
-                    status.placement.insert(target, placement.state);
+                    status.placement.insert(target, placement);
                 }
             }
         }

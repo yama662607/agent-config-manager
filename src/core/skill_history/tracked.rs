@@ -367,7 +367,7 @@ fn diff(old: &Path, new: &Path, before: &Tree, after: &Tree) -> Vec<String> {
                 if text.contains('\0') {
                     return None;
                 }
-                Some(crate::core::operations::redact_text(&text))
+                Some(crate::core::redact::redact_text(&text))
             };
             let (Some(a), Some(b)) = (read(old, before), read(new, after)) else {
                 lines.push("  本文は表示対象外です（大きなファイル、バイナリなど）".into());

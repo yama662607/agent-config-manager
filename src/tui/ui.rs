@@ -3,7 +3,7 @@ mod matrix;
 use super::app::{ActiveTab, App, Overlay};
 use super::view::Row;
 use crate::core::doctor::CheckStatus;
-use crate::core::operations::{redact_text, redact_value};
+use crate::core::redact::{redact_text, redact_value};
 use crate::core::skill_history::tracked::Action;
 use crate::paths::{get_agent_mcp_config_path, get_skill_path};
 use crossterm::event::KeyCode;

@@ -1,5 +1,6 @@
 //! Machine-local copy baselines and scoped recovery. Catalogs never carry this state.
 pub mod tracked;
+use crate::core::payload::is_payload;
 use crate::core::placement::{
     copy_dir_recursive, create_dir_link, stable_link_target, SkillPlacementMode,
 };
@@ -239,9 +240,7 @@ fn tree(path: &Path, source: bool) -> anyhow::Result<Option<Tree>> {
         .follow_links(source)
         .follow_root_links(source)
         .into_iter()
-        .filter_entry(|e| {
-            !source || e.depth() == 0 || ![".git", ".DS_Store"].iter().any(|n| e.file_name() == *n)
-        })
+        .filter_entry(|entry| !source || is_payload(entry))
     {
         let entry = entry?;
         let name = entry

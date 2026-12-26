@@ -12,7 +12,7 @@ assert.deepEqual(new Set(Object.values(pkg.bin)), new Set(['bin/acm.cjs']));
 assert.ok(!existsSync('src/cli.ts'), 'The TypeScript runtime must not remain');
 const found = existsSync('native') ? readdirSync('native').filter(name => platforms[name]) : [];
 if (process.argv.includes('--all')) assert.deepEqual(found.sort(), Object.keys(platforms).sort(), 'Release must contain all supported platforms');
-if (!process.argv.includes('--source')) assert.ok(found.length, 'Run just prepare-native before packing');
+if (!process.argv.includes('--source')) assert.ok(found.length, 'Run scripts/dev.sh prepare-native before packing');
 for (const platform of found) {
   const dir = join('native', platform);
   const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));

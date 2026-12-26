@@ -1,5 +1,7 @@
 # Verification record
 
+For a current checkout, run `scripts/verify.sh`. The command names below record the original run.
+
 Local environment: macOS arm64; Rust 1.95.0. The initial branch audit fetched all remotes, found the existing Rust rewrite already merged, and found no open PR containing additional migration work.
 
 - `just check`: passed. Formatting, Clippy with warnings denied, 32 Rust tests, and native package structure/version checks.

@@ -263,12 +263,20 @@ MCP/スキルのプロバイダー一覧JSONは従来の `servers` / `skills`、
 
 `--json` では引数・実行エラーも1つのJSON文書と非ゼロ終了コードで返します。複数対象への変更は `results` に対象ごとの結果を残し、成功済みの変更を保持して `retryTargets` を示します。複数資産の操作では `retryResources` を示す場合もあります。途中成功は内側のdetailも確認してください。`--verbose` はバージョン・スコープ・対象・カタログ情報をstderrへ追加し、stdoutのJSONを壊しません。TUIでも失敗・部分成功と外部エディターの終了エラーを表示します。
 
+## 開発と検証
+
+Bash、安定版 Rust と rustfmt・Clippy、テスト用の Python 3、配布用の Node.js と npm を使います。ローカルと CI は同じスクリプトで検証します。
+
 ```sh
-just check          # フォーマット・Clippy・Rustテスト・配布構成
-just build          # target/release/acm
-just dev --help
-just test-smoke     # npmパッケージを作成・展開して実行確認
+scripts/dev.sh run --help
+scripts/dev.sh fmt
+scripts/verify.sh test --test migration_test invalid_skill_metadata
+scripts/verify.sh check     # 整形・Clippy・Rust テスト・配布構成・公開前検査
+scripts/verify.sh smoke     # ビルド・パッケージ作成・展開・ランチャーの実行
+scripts/verify.sh           # CI と同じ検証一式
 ```
+
+テストの選択方法は `scripts/verify.sh --help`、変更ごとの検証観点は [verify スキル](.agents/skills/verify/SKILL.md) にまとめています。
 
 テストはホームとカタログを隔離し、プロバイダーのテスト用CLIを使います。アプリ本体はRustだけで動作します。`bin/` と `scripts/` のJavaScriptは起動・配布専用です。
 

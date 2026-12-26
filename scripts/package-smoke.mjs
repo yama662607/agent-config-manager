@@ -17,7 +17,13 @@ try {
   const env = { ...process.env, HOME: home, USERPROFILE: home, ACM_CATALOG_DIR: join(temp, 'catalog') };
   delete env.CLAUDE_CONFIG_DIR;
   delete env.CODEX_HOME;
-  for (const args of [['--version'], ['--help'], ['--catalog', 'mcp', 'list', '--json']]) {
+  const skill = join(process.cwd(), '.agents', 'skills', 'verify');
+  for (const args of [
+    ['--version'],
+    ['--help'],
+    ['--catalog', 'mcp', 'list', '--json'],
+    ['skill', 'validate', skill, '--json'],
+  ]) {
     const out = spawnSync(process.execPath, [launcher, ...args], { env, cwd: temp, encoding: 'utf8' });
     assert.equal(out.status, 0, out.stderr);
     if (args.includes('--json')) assert.deepEqual(JSON.parse(out.stdout), []);

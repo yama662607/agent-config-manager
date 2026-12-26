@@ -20,4 +20,4 @@
 
 - [x] 4.1 Update EN/JA help and usage documentation with new commands and recovery semantics; verify examples against native help.
 - [x] 4.2 Obtain independent advanced agent reviews for data integrity and provider/automation behavior, and fix all actionable findings with regressions.
-- [x] 4.3 Run just check, packaged smoke tests, strict OpenSpec validation and CI; record evidence and update the reviewable PR without publishing or merging.
+- [x] 4.3 Run source checks and packaged smoke tests (now `scripts/verify.sh`), strict OpenSpec validation and CI; record evidence and update the reviewable PR without publishing or merging.

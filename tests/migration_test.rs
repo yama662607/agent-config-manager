@@ -402,3 +402,29 @@ fn invalid_skill_metadata_stops_plugin_import_before_replacement() {
     assert!(!f.catalog.join("plugins-metadata.toml").exists());
     assert!(!f.catalog.join("skills").exists());
 }
+
+#[test]
+fn legacy_skill_migration_is_checked_before_adding_a_native_mcp() {
+    let f = Fixture::new();
+    let legacy = r#"{"skills":{"legacy":{"id":"legacy","addedAt":"2000"}}}"#;
+    let invalid = "[skills.legacy]\npinned = 'yes'\n";
+    let catalog = f.file("catalog/catalog.json", legacy);
+    let metadata = f.file("catalog/skills-metadata.toml", invalid);
+    let args = ["mcp", "add", "demo", "--command", "echo", "-t", "codex"];
+    let config = f.project.join(".codex/config.toml");
+    f.fail(&args);
+    assert!(
+        !config.exists(),
+        "native configuration changed before migration failed"
+    );
+    assert_eq!(fs::read_to_string(&catalog).unwrap(), legacy);
+    assert_eq!(fs::read_to_string(&metadata).unwrap(), invalid);
+    assert!(!f.catalog.join("catalog.toml").exists());
+    write(&metadata, "[skills.legacy]\npinned = true\n");
+    f.ok(&args);
+    assert_eq!(toml_file(&config)["mcp_servers"]["demo"]["command"], "echo");
+    assert_eq!(
+        toml_file(&metadata)["skills"]["legacy"]["installedAt"],
+        "2000"
+    );
+}

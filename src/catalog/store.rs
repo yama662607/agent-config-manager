@@ -162,10 +162,13 @@ pub fn mutate_catalog<T>(
 }
 
 /// A read never initializes, rewrites, or silently repairs a catalog.
+fn definitions(raw: &Value) -> anyhow::Result<CatalogFile> {
+    serde::Deserialize::deserialize(raw).context("Invalid catalog entry")
+}
+
 pub fn load_catalog() -> anyhow::Result<CatalogFile> {
     let raw = raw_catalog()?;
-    let mut catalog: CatalogFile =
-        serde_json::from_value(raw.clone()).context("Invalid catalog entry")?;
+    let mut catalog = definitions(&raw)?;
     let metadata = load_skills_metadata()?;
     let mut discovered = HashMap::new();
     let dir = get_catalog_skills_dir();
@@ -217,14 +220,28 @@ pub fn load_catalog() -> anyhow::Result<CatalogFile> {
     Ok(catalog)
 }
 
-pub fn list_mcps() -> anyhow::Result<Vec<McpCatalogEntry>> {
-    let mut entries: Vec<_> = load_catalog()?.mcps.into_values().collect();
+fn sorted_mcps(mcps: HashMap<String, McpCatalogEntry>) -> Vec<McpCatalogEntry> {
+    let mut entries: Vec<_> = mcps.into_values().collect();
     entries.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(entries)
+    entries
+}
+
+fn mcp_definitions() -> anyhow::Result<HashMap<String, McpCatalogEntry>> {
+    let catalog = definitions(&raw_catalog()?)?;
+    // persist_catalog migrates legacy timestamps. Detect malformed metadata
+    // before a provider write, without traversing the skill payloads.
+    if !catalog.skills.is_empty() {
+        load_skills_metadata()?;
+    }
+    Ok(catalog.mcps)
+}
+
+pub fn list_mcps() -> anyhow::Result<Vec<McpCatalogEntry>> {
+    Ok(sorted_mcps(mcp_definitions()?))
 }
 
 pub fn get_mcp(id: &str) -> anyhow::Result<Option<McpCatalogEntry>> {
-    Ok(load_catalog()?.mcps.get(id).cloned())
+    Ok(mcp_definitions()?.remove(id))
 }
 
 pub fn add_mcp(entry: McpCatalogEntry) -> anyhow::Result<()> {
@@ -244,10 +261,19 @@ pub fn remove_mcp(id: &str) -> anyhow::Result<bool> {
     mutate_catalog(|raw| Ok(object_at(raw, "mcps")?.remove(id).is_some()))
 }
 
-pub fn list_skills() -> anyhow::Result<Vec<SkillCatalogEntry>> {
-    let mut entries: Vec<_> = load_catalog()?.skills.into_values().collect();
+fn sorted_skills(skills: HashMap<String, SkillCatalogEntry>) -> Vec<SkillCatalogEntry> {
+    let mut entries: Vec<_> = skills.into_values().collect();
     entries.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(entries)
+    entries
+}
+
+pub fn list_skills() -> anyhow::Result<Vec<SkillCatalogEntry>> {
+    Ok(sorted_skills(load_catalog()?.skills))
+}
+
+pub(crate) fn catalog_lists() -> anyhow::Result<(Vec<McpCatalogEntry>, Vec<SkillCatalogEntry>)> {
+    let catalog = load_catalog()?;
+    Ok((sorted_mcps(catalog.mcps), sorted_skills(catalog.skills)))
 }
 
 pub fn get_skill(id: &str) -> anyhow::Result<Option<SkillCatalogEntry>> {

@@ -146,11 +146,12 @@ pub fn plugin_import(source: &Path, id: Option<&str>, force: bool) -> anyhow::Re
 }
 
 pub fn catalog_plugin_ids() -> anyhow::Result<Vec<String>> {
+    plugin_ids(&read_value(&metadata_path())?)
+}
+
+pub(super) fn plugin_ids(metadata: &Value) -> anyhow::Result<Vec<String>> {
     let mut ids = BTreeSet::new();
-    if let Some(plugins) = read_value(&metadata_path())?
-        .get("plugins")
-        .and_then(Value::as_object)
-    {
+    if let Some(plugins) = metadata.get("plugins").and_then(Value::as_object) {
         ids.extend(plugins.keys().cloned());
     }
     let dir = get_catalog_plugins_dir();

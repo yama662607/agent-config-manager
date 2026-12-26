@@ -905,3 +905,23 @@ fn project_scope_survives_catalog_flag_on_a_nested_plugin_command() {
         .unwrap()
         .contains("Use --home"));
 }
+
+#[test]
+fn mcp_queries_do_not_read_unrelated_skill_payloads() {
+    let f = Fixture::new();
+    f.ok(&["mcp", "add", "demo", "--command", "echo", "--catalog"]);
+    let path = f.file("catalog/skills/invalid/SKILL.md", "");
+    fs::write(&path, [0xff]).unwrap();
+    let catalog = f.catalog.join("catalog.toml");
+    let before = fs::read(&catalog).unwrap();
+    assert_eq!(f.json(&["mcp", "list", "--catalog"])[0]["id"], "demo");
+    assert_eq!(
+        f.json(&["mcp", "show", "demo", "--catalog"])["recipe"]["command"],
+        "echo"
+    );
+    assert_eq!(f.json(&["mcp", "list"])["totalCount"], 0);
+    f.fail(&["skill", "list"]);
+    f.fail(&["status"]);
+    assert_eq!(fs::read(&path).unwrap(), [0xff]);
+    assert_eq!(fs::read(&catalog).unwrap(), before);
+}

@@ -5,11 +5,10 @@ use super::Outcome;
 use crate::adapters::ServerInfo;
 use crate::core::doctor::{run_doctor, CheckStatus, DiagnosticReport};
 pub use crate::core::editor::run_external_editor;
-use crate::core::mcp::{get_mcp_workspace_status, mcp_native_identity, toggle_mcp};
+use crate::core::mcp::{mcp_native_identity, toggle_mcp};
 use crate::core::operations::Batch;
-use crate::core::plugin::{get_plugin_workspace_status, plugin_install, plugin_remove};
+use crate::core::plugin::{plugin_install, plugin_remove};
 use crate::core::skill::deployment::tracked::Action;
-use crate::core::skill::get_skill_workspace_status;
 use crate::paths::{
     get_agent_mcp_config_path, get_catalog_plugin_dir, get_catalog_skill_dir, get_skill_path,
     home_dir,
@@ -182,7 +181,9 @@ impl App {
 
     pub fn refresh(&mut self) -> anyhow::Result<()> {
         let mut errors = Vec::new();
-        match get_skill_workspace_status(&self.project_root, &self.targets) {
+        let workspace =
+            crate::core::workspace::read(&self.project_root, &self.targets, &self.project_root);
+        match workspace.skills {
             Ok(status) => self.skills = status.skills,
             Err(error) => {
                 self.skills.clear();
@@ -190,9 +191,15 @@ impl App {
             }
         }
         self.work.skill_content = None;
-        self.work.descriptions = self
+        self.work.descriptions = workspace
+            .catalog_skills
+            .into_iter()
+            .map(|entry| (entry.id, entry.description))
+            .collect();
+        let inline: Vec<_> = self
             .skills
             .iter()
+            .filter(|skill| skill.source == ResourceSource::Inline)
             .filter_map(|s| {
                 let data = std::fs::read_to_string(self.skill_editor_path(&s.name)?).ok()?;
                 Some((
@@ -201,19 +208,20 @@ impl App {
                 ))
             })
             .collect();
+        self.work.descriptions.extend(inline);
         self.marked.retain(|name| {
             self.skills
                 .iter()
                 .any(|s| &s.name == name && s.source == ResourceSource::Catalog)
         });
-        match get_mcp_workspace_status(&self.project_root, &self.targets) {
+        match workspace.mcps {
             Ok(status) => self.mcps = status.servers,
             Err(error) => {
                 self.mcps.clear();
                 errors.push(error.to_string());
             }
         }
-        match get_plugin_workspace_status(&self.project_root, &self.targets) {
+        match workspace.plugins {
             Ok(status) => self.plugins = status.plugins,
             Err(error) => {
                 self.plugins.clear();

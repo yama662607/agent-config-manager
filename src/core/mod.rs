@@ -15,3 +15,4 @@ pub mod skill;
 pub use skill::deployment as skill_history;
 pub mod skill_source;
 pub mod validate;
+pub(crate) mod workspace;

@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub(super) struct Workspace {
     pub matrix: bool,
     pub column: usize,
+    pub skill_content: Option<(String, String)>,
     pub descriptions: HashMap<String, String>,
     pub action: Action,
     pub plans: Vec<Review>,

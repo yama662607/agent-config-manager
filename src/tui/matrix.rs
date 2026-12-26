@@ -1,6 +1,16 @@
-use super::*;
+use super::{
+    app::App,
+    ui::{bold, fg, fit, frame, span, BLUE, DIM, GOLD, MINT, PANEL, SEL, TEXT},
+    view::Row,
+};
+use ratatui::{
+    layout::{Constraint as C, Layout, Rect},
+    text::Line,
+    widgets::{List, ListItem, Paragraph},
+    Frame,
+};
 
-pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
+pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) -> usize {
     let targets = app.destinations();
     let start = app.work.column.min(targets.len().saturating_sub(1));
     let width = area.width.saturating_sub(2) as usize;
@@ -29,12 +39,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         BLUE,
     )];
     for (i, &t) in targets[start..end].iter().enumerate() {
-        let label = app.target_label(t);
-        let label = match label.as_str() {
-            "DeepSeek Harness" => "DeepSeek",
-            "Claude Code" if cell < 12 => "Claude",
-            _ => &label,
-        };
+        let label = app.label_target(t).compact_label(cell);
         labels.push(span(fit(label, cell), BLUE));
         app.work.hits.matrix.push((
             Rect::new(
@@ -81,7 +86,6 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     if items.is_empty() {
         f.render_widget(Paragraph::new("該当なし。Esc で絞り込みを解除"), rows);
     }
-    app.skill_list_state.select(Some(app.selected_skill_index));
     f.render_stateful_widget(
         List::new(items)
             .highlight_symbol("› ")
@@ -91,5 +95,5 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     );
     app.work.hits.list = rows;
     app.work.hits.offset = app.skill_list_state.offset();
-    app.page_size = rows.height.max(1) as usize;
+    rows.height.max(1) as usize
 }

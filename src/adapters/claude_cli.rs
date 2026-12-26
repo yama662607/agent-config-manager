@@ -20,7 +20,7 @@ pub(super) fn applies(target: TargetName, path: &Path) -> bool {
 }
 
 fn claude_command(target: TargetName, args: &[String]) -> anyhow::Result<()> {
-    crate::core::plugin::provider_command(target, &home_dir(), args)
+    crate::core::provider_command::bounded_provider_command(target, &home_dir(), args)
         .map(|_| ())
         .map_err(|error| {
             anyhow::anyhow!(

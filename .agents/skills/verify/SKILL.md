@@ -15,7 +15,7 @@ Work from the repository root. Start with the user-visible outcome and the files
 
 ## Exercise the changed behavior
 
-Use `tests/common/mod.rs` and its `Fixture` for CLI mutations. Use fake provider commands. Keep HOME, USERPROFILE and ACM_CATALOG_DIR isolated, and clear provider home overrides. In-process tests that change these variables must serialize access and restore them. Use separate processes for incompatible target registries.
+Use `tests/common/mod.rs` and its `Fixture` for CLI mutations. Use fake provider commands. For desktop plugin discovery, set discovery_roots to a fixture directory. Isolating HOME alone still allows scans of system application directories. Keep HOME, USERPROFILE and ACM_CATALOG_DIR isolated, and clear provider home overrides. In-process tests that change these variables must serialize access and restore them. Use separate processes for incompatible target registries.
 
 | Changed area | Evidence to collect |
 | --- | --- |

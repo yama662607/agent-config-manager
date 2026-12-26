@@ -3,8 +3,8 @@ use crate::adapters::{get_mcp_servers, ServerInfo};
 use crate::core::doctor::{run_doctor, CheckStatus, DiagnosticReport};
 use crate::core::mcp::{get_mcp_workspace_status, mcp_disable, mcp_enable};
 use crate::core::plugin::{get_plugin_workspace_status, plugin_install, plugin_remove};
+use crate::core::skill::deployment::tracked::Action;
 use crate::core::skill::get_skill_workspace_status;
-use crate::core::skill_history::tracked::Action;
 use crate::paths::{
     get_agent_mcp_config_path, get_catalog_plugin_dir, get_catalog_skill_dir, get_skill_path,
     home_dir,

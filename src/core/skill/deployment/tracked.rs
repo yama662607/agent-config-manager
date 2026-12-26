@@ -135,7 +135,7 @@ impl Review {
                     if let Some(reason) =
                         conflict(Some(before), baseline(&scope)?.as_ref(), &desired)
                     {
-                        bail!("{reason}");
+                        bail!(reason.message());
                     }
                 }
                 self.source = Some(desired);
@@ -207,8 +207,7 @@ impl Review {
         } else {
             let scope = Scope::new(root, target, name)?;
             check_destination(&scope, false)?;
-            let _lock = FileLock::acquire(&resource_lock_path(&scope.destination))?;
-            check_destination(&scope, false)?;
+            let _lock = lock_destination(&scope, false)?;
             let current = tree(&scope.destination, false)?;
             if current != self.before {
                 bail!("確認後に配布先が変わりました");
@@ -239,7 +238,7 @@ impl Review {
                     bail!("確認後に配布元が変わりました");
                 }
                 if let Some(reason) = conflict(current.as_ref(), previous.as_ref(), &desired) {
-                    bail!("{reason}");
+                    bail!(reason.message());
                 }
                 if current.as_ref() == Some(&desired) {
                     return Ok(None);
@@ -312,8 +311,7 @@ impl Receipt {
                 })?;
             }
             Restore::Link { before, after } => {
-                let _lock = FileLock::acquire(&resource_lock_path(&scope.destination))?;
-                check_destination(&scope, false)?;
+                let _lock = lock_destination(&scope, false)?;
                 let current = tree(&scope.destination, false)?;
                 if let Some(expected) = after {
                     if fs::read_link(&scope.destination).ok().as_ref() != Some(expected) {
@@ -340,13 +338,12 @@ impl Receipt {
 fn diff(old: &Path, new: &Path, before: &Tree, after: &Tree) -> Vec<String> {
     let mut lines = vec![];
     let delta = changes(Some(before), Some(after));
-    for (key, label) in [("added", "追加"), ("removed", "削除"), ("modified", "変更")] {
-        for name in delta[key]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
+    for (names, label) in [
+        (&delta.added, "追加"),
+        (&delta.removed, "削除"),
+        (&delta.modified, "変更"),
+    ] {
+        for name in names {
             if name.is_empty() {
                 continue;
             }

@@ -221,3 +221,27 @@ fn add_force_never_previews_overwriting_a_catalog_entry() {
         .contains("import --force"));
     assert_eq!(fs::read_to_string(old).unwrap(), "original");
 }
+
+#[test]
+fn preview_backup_flag_matches_new_repeated_and_changed_copies() {
+    let f = Fixture::new();
+    let source = f.skill("probe");
+    f.ok(&["skill", "import", source.to_str().unwrap(), "--catalog"]);
+    let args = ["skill", "add", "probe", "--copy", "-t", "codex"];
+    let mut preview = args.to_vec();
+    preview.push("--dry-run");
+    let count = || {
+        f.json(&["skill", "backups", "probe", "-t", "codex"])["backups"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    for (revision, expected) in [("one", false), ("one", false), ("two", true)] {
+        fs::write(f.catalog.join("skills/probe/revision"), revision).unwrap();
+        let before = count();
+        assert_eq!(f.json(&preview)["targets"][0]["backupRequired"], expected);
+        assert_eq!(count(), before);
+        f.ok(&args);
+        assert_eq!(count(), before + usize::from(expected));
+    }
+}

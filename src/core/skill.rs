@@ -1,3 +1,4 @@
+pub mod deployment;
 pub(crate) mod plan;
 use crate::adapters::grok::{register_skill_path, set_skill_disabled};
 use crate::catalog::store::list_skills;
@@ -177,7 +178,7 @@ pub fn skill_add<P: AsRef<Path>>(
     skill_add_with_options(project_root, skill_id, targets, placement, false)
 }
 
-pub use crate::core::skill_history::{list_skill_backups, restore_skill_backup};
+pub use crate::core::skill::deployment::{list_skill_backups, restore_skill_backup};
 
 pub fn preview_skill_add<P: AsRef<Path>>(
     project_root: P,
@@ -226,7 +227,7 @@ fn plan_target(
     let change = if target.spec().uses_config_skill_registry {
         Change::Register(Registration::preview(root, target, skill, None)?)
     } else {
-        Change::Directory(crate::core::skill_history::plan_placement(
+        Change::Directory(crate::core::skill::deployment::plan_placement(
             root,
             target,
             skill,
@@ -301,7 +302,7 @@ pub fn skill_remove<P: AsRef<Path>>(
             let registry_config = get_agent_mcp_config_path(root, target);
             set_skill_disabled(&registry_config, skill_name, true)?;
         } else {
-            crate::core::skill_history::remove_skill_placement(root, target, skill_name)?;
+            crate::core::skill::deployment::remove_skill_placement(root, target, skill_name)?;
         }
     }
 
@@ -637,8 +638,9 @@ pub fn skill_rename<P: AsRef<Path>>(
             }
         }
     }
-    let mut recovery =
-        crate::core::skill_history::SkillRenameState::prepare(root, old_name, new_name, targets)?;
+    let mut recovery = crate::core::skill::deployment::SkillRenameState::prepare(
+        root, old_name, new_name, targets,
+    )?;
     let staging = tempfile::tempdir_in(get_catalog_skills_dir())?;
     let backup = staging.path().join("catalog");
     fs::rename(&old_cat, &backup)?;

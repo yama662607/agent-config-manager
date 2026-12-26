@@ -1,6 +1,6 @@
 use super::app::{ActiveTab, App, Overlay};
 use super::view::Filter;
-use crate::core::skill_history::tracked::{Action, Receipt, Review};
+use crate::core::skill::deployment::tracked::{Action, Receipt, Review};
 use crate::paths::{get_tui_history_path, get_tui_state_path};
 use crate::storage::{object_at, read_value, update_value};
 use crate::types::TargetName;

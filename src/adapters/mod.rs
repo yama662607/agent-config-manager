@@ -1,9 +1,11 @@
+mod claude_cli;
+mod config_file;
 pub mod deepseek;
 pub mod grok;
 
 use crate::error::ErrorCode;
-use crate::paths::{get_disabled_mcps_dir, home_dir};
-use crate::storage::{object_at, read_value, update_value, write_value, FileLock};
+use crate::paths::get_disabled_mcps_dir;
+use crate::storage::{read_value, write_value, FileLock};
 use crate::types::{McpRecipe, TargetName, TransportType};
 use anyhow::{bail, Context};
 use serde_json::{json, Map, Value};
@@ -196,21 +198,28 @@ fn operation_lock(path: &Path) -> PathBuf {
     ))
 }
 
-fn servers(value: &Value, target: TargetName) -> anyhow::Result<Map<String, Value>> {
-    match value.get(server_block(target)) {
-        Some(value) => value
-            .as_object()
-            .cloned()
-            .context("MCP server block must be an object"),
-        None => Ok(Map::new()),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    DeepSeek,
+    ClaudeCli,
+    ConfigFile,
+}
+
+fn backend(target: TargetName, path: &Path) -> Backend {
+    if target == TargetName::DeepSeek {
+        Backend::DeepSeek
+    } else if claude_cli::applies(target, path) {
+        Backend::ClaudeCli
+    } else {
+        Backend::ConfigFile
     }
 }
 
 pub fn raw_servers(target: TargetName, path: &Path) -> anyhow::Result<Map<String, Value>> {
-    if target == TargetName::DeepSeek {
-        return deepseek::raw_servers(path);
+    match backend(target, path) {
+        Backend::DeepSeek => deepseek::raw_servers(path),
+        Backend::ClaudeCli | Backend::ConfigFile => config_file::raw(target, path),
     }
-    servers(&read_value(path)?, target)
 }
 
 pub fn resolve_key(servers: &Map<String, Value>, name: &str) -> String {
@@ -236,146 +245,34 @@ pub fn get_mcp_servers<P: AsRef<Path>>(
 ) -> anyhow::Result<HashMap<String, ServerInfo>> {
     let path = config_path.as_ref();
     validate_mcp_mutation_target(target, path)?;
-    if target == TargetName::DeepSeek {
-        return deepseek::get_mcp_servers(path);
+    match backend(target, path) {
+        Backend::DeepSeek => deepseek::get_mcp_servers(path),
+        Backend::ClaudeCli | Backend::ConfigFile => config_file::read(target, path),
     }
-    let configured = raw_servers(target, path)?;
-    let mut result = HashMap::new();
-    for (name, server) in &configured {
-        result.insert(
-            name.clone(),
-            ServerInfo {
-                enabled: server
-                    .get("enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-                recipe: Some(recipe_from_native(server)?),
-            },
-        );
-    }
-    if !target.spec().mcp_supports_inline_enabled {
-        for (name, value) in read_value(&disabled_path(path))?.as_object().unwrap() {
-            if !configured.contains_key(name) {
-                result.insert(
-                    name.clone(),
-                    ServerInfo {
-                        enabled: false,
-                        recipe: Some(recipe_from_native(value)?),
-                    },
-                );
-            }
-        }
-    }
-    Ok(result)
-}
-
-fn delegates_user_mcp_to_cli(target: TargetName, path: &Path) -> bool {
-    let spec = target.spec();
-    if !spec.mcp_delegates_user_scope_to_cli {
-        return false;
-    }
-    let home_config = crate::paths::get_agent_mcp_config_path(home_dir(), target);
-    path == home_config
-        || path
-            .canonicalize()
-            .ok()
-            .zip(home_config.canonicalize().ok())
-            .is_some_and(|(a, b)| a == b)
 }
 
 /// Check whether the native CLI can mutate the resolved user MCP file.
 pub fn validate_mcp_mutation_target(target: TargetName, path: &Path) -> anyhow::Result<()> {
-    if delegates_user_mcp_to_cli(target, path) {
+    if backend(target, path) == Backend::ClaudeCli {
         crate::core::plugin_verification::validate_provider_paths(target, "mcp")?;
     }
     Ok(())
 }
 
-fn claude_command(target: TargetName, args: &[String]) -> anyhow::Result<()> {
-    crate::core::plugin::provider_command(target, &home_dir(), args)
-        .map(|_| ())
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "claude mcp failed: {}",
-                crate::core::redact::redact_command_output(&format!("{error:#}"), args)
-            )
-        })
-}
-
-fn claude_remove(target: TargetName, key: &str) -> anyhow::Result<()> {
-    claude_command(
-        target,
-        &["mcp", "remove", key, "-s", "user"].map(String::from),
-    )
-}
-
-fn claude_add(target: TargetName, key: &str, server: &Value) -> anyhow::Result<()> {
-    let definition = serde_json::to_string(server)?;
-    claude_command(
-        target,
-        &["mcp", "add-json", key, &definition, "-s", "user"].map(String::from),
-    )
-}
-
 fn put_server(target: TargetName, path: &Path, key: &str, server: &Value) -> anyhow::Result<()> {
-    if target == TargetName::DeepSeek {
-        return deepseek::put_server(path, key, server);
+    match backend(target, path) {
+        Backend::DeepSeek => deepseek::put_server(path, key, server),
+        Backend::ClaudeCli => claude_cli::put(target, path, key, server),
+        Backend::ConfigFile => config_file::put(target, path, key, server),
     }
-    if delegates_user_mcp_to_cli(target, path) {
-        let previous = raw_servers(target, path)?.get(key).cloned();
-        if previous.as_ref() == Some(server) {
-            return Ok(());
-        }
-        if previous.is_some() {
-            claude_remove(target, key)?;
-        }
-        if let Err(error) = claude_add(target, key, server) {
-            if let Some(previous) = previous {
-                if let Err(rollback) = claude_add(target, key, &previous) {
-                    return Err(error.context(format!(
-                        "Restoring the previous server also failed: {rollback}"
-                    )));
-                }
-            }
-            return Err(error);
-        }
-        let actual = raw_servers(target, path)?;
-        if !actual.get(key).is_some_and(|actual| {
-            server
-                .as_object()
-                .unwrap()
-                .iter()
-                .all(|(k, v)| actual.get(k) == Some(v))
-        }) {
-            bail!("Claude reported success but the requested server was not persisted: {key}");
-        }
-    } else {
-        update_value(path, |value| {
-            object_at(value, server_block(target))?.insert(key.into(), server.clone());
-            Ok(())
-        })?;
-    }
-    Ok(())
 }
 
 fn delete_server(target: TargetName, path: &Path, key: &str) -> anyhow::Result<()> {
-    if target == TargetName::DeepSeek {
-        return deepseek::delete_server(path, key);
+    match backend(target, path) {
+        Backend::DeepSeek => deepseek::delete_server(path, key),
+        Backend::ClaudeCli => claude_cli::delete(target, path, key),
+        Backend::ConfigFile => config_file::delete(target, path, key),
     }
-    if delegates_user_mcp_to_cli(target, path) {
-        if raw_servers(target, path)?.contains_key(key) {
-            claude_remove(target, key)?;
-            if raw_servers(target, path)?.contains_key(key) {
-                bail!("Claude did not remove {key}");
-            }
-        }
-    } else if path.exists() {
-        update_value(path, |value| {
-            object_at(value, server_block(target))?.remove(key);
-            Ok(())
-        })?;
-    }
-    Ok(())
 }
 
 /// Read-only validation shared by previews and locked writes.
@@ -502,48 +399,12 @@ pub fn set_mcp_enabled<P: AsRef<Path>>(
     let path = config_path.as_ref();
     validate_mcp_mutation_target(target, path)?;
     let _operation = FileLock::acquire(&operation_lock(path))?;
-    if target == TargetName::DeepSeek {
-        return deepseek::set_server_enabled(path, name, enabled);
-    }
-    if target.spec().mcp_supports_inline_enabled {
-        return update_value(path, |value| {
-            let servers = object_at(value, server_block(target))?;
-            let key = resolve_key(servers, name);
-            let server = servers
-                .get_mut(&key)
-                .with_context(|| format!("MCP server not configured: {name}"))?;
-            server["enabled"] = json!(enabled);
-            Ok(())
-        });
-    }
-    let saved_path = disabled_path(path);
-    let configured = raw_servers(target, path)?;
-    let mut saved = read_value(&saved_path)?;
-    let mut key = resolve_key(&configured, name);
-    if !configured.contains_key(&key) {
-        key = resolve_key(saved.as_object().unwrap(), name);
-    }
-    if enabled {
-        if configured.contains_key(&key) {
-            return Ok(());
+    match backend(target, path) {
+        Backend::DeepSeek => deepseek::set_server_enabled(path, name, enabled),
+        Backend::ClaudeCli | Backend::ConfigFile => {
+            config_file::set_enabled(target, path, name, enabled)
         }
-        let server = saved
-            .get(&key)
-            .with_context(|| {
-                format!("No saved definition for {name}; add it from the catalog first")
-            })?
-            .clone();
-        put_server(target, path, &key, &server)?;
-        saved.as_object_mut().unwrap().remove(&key);
-        write_value(&saved_path, &saved)?;
-    } else if let Some(server) = configured.get(&key) {
-        saved[&key] = server.clone();
-        write_value(&saved_path, &saved)?;
-        delete_server(target, path, &key)?;
-    } else if saved.get(&key).is_none() {
-        bail!("MCP server not configured: {name}");
     }
-    Ok(())
 }
 
 #[cfg(test)]

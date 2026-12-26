@@ -1,7 +1,8 @@
 //! Skill review and execution shared by single and multi-skill operations.
 use super::deployment::tracked::{Action, Receipt, Review};
+use super::destination::{registry_path, Strategy};
 use crate::adapters::grok::is_skill_path_registered;
-use crate::paths::{get_agent_mcp_config_path, get_catalog_skills_dir};
+use crate::paths::get_catalog_skills_dir;
 use crate::types::{SkillStatus, TargetName};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -22,14 +23,11 @@ pub(crate) fn check_registry(
     marked: &BTreeSet<String>,
     target: TargetName,
 ) -> anyhow::Result<()> {
-    if !target.spec().uses_config_skill_registry {
+    let Some(config) = registry_path(root, target) else {
         return Ok(());
-    }
+    };
     let catalog = get_catalog_skills_dir();
-    if !is_skill_path_registered(
-        get_agent_mcp_config_path(root, target),
-        &catalog.display().to_string(),
-    )? {
+    if !is_skill_path_registered(config, &catalog.display().to_string())? {
         // Grok scans the directory, even if a skill is absent from the catalog index.
         for entry in std::fs::read_dir(catalog)? {
             let entry = entry?;
@@ -70,7 +68,10 @@ pub(crate) fn prepare(
                 Action::Add
             });
             if !eligible(skill, target, action) {
-                if !batch && action == Action::Update && target.spec().uses_config_skill_registry {
+                if !batch
+                    && action == Action::Update
+                    && Strategy::for_target(target) == Strategy::Registry
+                {
                     let check = Review::new(root, target, &skill.name, action);
                     if check.error.is_some() {
                         plans.push(check);

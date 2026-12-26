@@ -1,23 +1,20 @@
 pub(crate) mod batch;
 pub mod deployment;
+pub(crate) mod destination;
 pub(crate) mod history;
 pub(crate) mod plan;
-use crate::adapters::grok::{register_skill_path, set_skill_disabled};
 use crate::catalog::store::list_skills;
-use crate::core::placement::{
-    copy_skill_dir_to_config_with_options, default_placement_mode, inspect_skill_placement,
-    SkillPlacementMode,
-};
+use crate::core::placement::{default_placement_mode, inspect_skill_placement, SkillPlacementMode};
 use crate::core::validate::validate_skill_name;
 use crate::error::ErrorCode;
 use crate::paths::{
-    get_agent_mcp_config_path, get_agent_skills_dir, get_catalog_skill_dir, get_catalog_skills_dir,
-    get_skill_path, home_dir,
+    get_agent_skills_dir, get_catalog_skill_dir, get_catalog_skills_dir, get_skill_path, home_dir,
 };
 use crate::types::{
     ResourceSource, SkillPlacementState, SkillStatus, SkillWorkspaceStatus, TargetName,
 };
 use anyhow::Context;
+use destination::{registry_path, Destination, Source, Strategy};
 use plan::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -66,8 +63,7 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
 
     // 2. Scan each target directory
     for &target in targets {
-        if target.spec().uses_config_skill_registry {
-            let config = get_agent_mcp_config_path(root, target);
+        if let Some(config) = registry_path(root, target) {
             for registered in crate::adapters::grok::skill_paths(&config)? {
                 let dir = crate::paths::expand_home(&registered);
                 if !dir.is_dir() {
@@ -226,18 +222,12 @@ fn plan_target(
     mode: SkillPlacementMode,
     force: bool,
 ) -> anyhow::Result<TargetPlan> {
-    let change = if target.spec().uses_config_skill_registry {
-        Change::Register(Registration::preview(root, target, skill, None)?)
-    } else {
-        Change::Directory(crate::core::skill::deployment::plan_placement(
-            root,
-            target,
-            skill,
-            &get_catalog_skill_dir(skill),
-            mode,
-            force,
-        )?)
-    };
+    let change = Destination::new(root, target, skill).plan(
+        Source::Catalog,
+        &get_catalog_skill_dir(skill),
+        mode,
+        force,
+    )?;
     Ok(TargetPlan {
         target,
         skill: skill.into(),
@@ -270,21 +260,12 @@ pub fn skill_add_with_options<P: AsRef<Path>>(
     crate::paths::warn_unsupported_scope(root, targets, "skills");
 
     for &target in targets {
-        if target.spec().uses_config_skill_registry {
-            let registry_config = get_agent_mcp_config_path(root, target);
-            let catalog_skills = get_catalog_skills_dir();
-            register_skill_path(&registry_config, &catalog_skills.display().to_string())?;
-            set_skill_disabled(&registry_config, skill_id, false)?;
-        } else {
-            copy_skill_dir_to_config_with_options(
-                root,
-                target,
-                skill_id,
-                &source_dir,
-                mode,
-                force,
-            )?;
-        }
+        Destination::new(root, target, skill_id).deploy(
+            Source::Catalog,
+            &source_dir,
+            mode,
+            force,
+        )?;
     }
 
     Ok(())
@@ -300,12 +281,7 @@ pub fn skill_remove<P: AsRef<Path>>(
     let root = project_root.as_ref();
 
     for &target in targets {
-        if target.spec().uses_config_skill_registry {
-            let registry_config = get_agent_mcp_config_path(root, target);
-            set_skill_disabled(&registry_config, skill_name, true)?;
-        } else {
-            crate::core::skill::deployment::remove_skill_placement(root, target, skill_name)?;
-        }
+        Destination::new(root, target, skill_name).remove()?;
     }
 
     Ok(())
@@ -392,7 +368,7 @@ pub(crate) fn plan_skill_update<P: AsRef<Path>>(
                 .get(&target)
                 .copied()
                 .unwrap_or(SkillPlacementState::Missing);
-            let skip = if target.spec().uses_config_skill_registry
+            let skip = if Strategy::for_target(target) == Strategy::Registry
                 && state == SkillPlacementState::Registered
             {
                 Some("Registered catalog path is already current")
@@ -627,8 +603,7 @@ pub fn skill_rename<P: AsRef<Path>>(
         if let Ok(meta) = fs::symlink_metadata(&old) {
             placements.push((old, new, meta.file_type().is_symlink()));
         }
-        if target.spec().uses_config_skill_registry {
-            let path = get_agent_mcp_config_path(root, target);
+        if let Some(path) = registry_path(root, target) {
             if crate::adapters::grok::is_skill_path_registered(
                 &path,
                 &get_catalog_skills_dir().display().to_string(),

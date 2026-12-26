@@ -1,9 +1,11 @@
 use super::navigation::{Focus, Movement};
 use super::view::{Filter, Row};
+use super::Outcome;
 use crate::adapters::ServerInfo;
 use crate::core::doctor::{run_doctor, CheckStatus, DiagnosticReport};
 pub use crate::core::editor::run_external_editor;
 use crate::core::mcp::{get_mcp_workspace_status, mcp_native_identity, toggle_mcp};
+use crate::core::operations::Batch;
 use crate::core::plugin::{get_plugin_workspace_status, plugin_install, plugin_remove};
 use crate::core::skill::deployment::tracked::Action;
 use crate::core::skill::get_skill_workspace_status;
@@ -116,7 +118,7 @@ pub struct App {
     pub preview_scroll: u16,
 
     // Status / Message
-    pub status_message: Option<String>,
+    pub outcome: Option<Outcome>,
 
     // Flag to trigger external editor
     pub pending_editor_file: Option<PathBuf>,
@@ -169,16 +171,22 @@ impl App {
             search_mode: false,
             search_query: String::new(),
             preview_scroll: 0,
-            status_message: None,
+            outcome: None,
             pending_editor_file: None,
             pending_edit_targets: Vec::new(),
             pending_mcp_editor: None,
         };
-        app.refresh();
+        app.reload();
         app
     }
 
-    pub fn refresh(&mut self) {
+    fn reload(&mut self) {
+        if let Err(error) = self.refresh() {
+            self.outcome = Some(Outcome::failure(error.to_string()));
+        }
+    }
+
+    pub fn refresh(&mut self) -> anyhow::Result<()> {
         let mut errors = Vec::new();
         match get_skill_workspace_status(&self.project_root, &self.targets) {
             Ok(status) => self.skills = status.skills,
@@ -227,23 +235,25 @@ impl App {
                 }
             }
         }
+        self.select(self.index());
         if !errors.is_empty() {
-            self.status_message = Some(crate::core::redact::redact_text(&format!(
+            anyhow::bail!(crate::core::redact::redact_text(&format!(
                 "Error: {}",
                 errors.join("; ")
             )));
         }
-        self.select(self.index());
+        Ok(())
     }
 
     pub fn toggle_scope(&mut self) {
         if self.is_home_scope && crate::paths::is_home_scope(&self.initial_project_root) {
-            self.status_message =
-                Some("ホームから起動しています。プロジェクト内で acm を起動してください。".into());
+            self.outcome = Some(Outcome::notice(
+                "ホームから起動しています。プロジェクト内で acm を起動してください。",
+            ));
             return;
         }
         if let Err(e) = self.save_position() {
-            self.status_message = Some(e.to_string());
+            self.outcome = Some(Outcome::failure(e.to_string()));
             return;
         }
         self.search_query.clear();
@@ -255,13 +265,13 @@ impl App {
         self.is_home_scope = !self.is_home_scope;
         if self.is_home_scope {
             self.project_root = home_dir();
-            self.status_message = Some("ホームの設定を表示中です。".to_string());
+            self.outcome = Some(Outcome::notice("ホームの設定を表示中です。"));
         } else {
             self.project_root = self.initial_project_root.clone();
-            self.status_message = Some(format!(
+            self.outcome = Some(Outcome::notice(format!(
                 "プロジェクトを表示中  {}",
                 self.project_root.display()
-            ));
+            )));
         }
         self.selected_skill_index = 0;
         self.selected_mcp_index = 0;
@@ -269,9 +279,9 @@ impl App {
         self.selected_check_index = 0;
         self.doctor_report = None;
         self.preview_scroll = 0;
-        self.refresh();
+        self.reload();
         if let Err(e) = self.restore_position() {
-            self.status_message = Some(e.to_string());
+            self.outcome = Some(Outcome::failure(e.to_string()));
         }
     }
 
@@ -387,7 +397,7 @@ impl App {
         (self.search_query, self.filter) = std::mem::take(&mut self.saved[tab as usize]);
         self.expanded = false;
         if tab == ActiveTab::Doctor {
-            self.refresh();
+            self.reload();
         }
         self.select(self.index());
     }
@@ -474,7 +484,7 @@ impl App {
     }
 
     fn no_selection(&mut self) {
-        self.status_message = Some("選択できる項目がありません。".into());
+        self.outcome = Some(Outcome::notice("選択できる項目がありません。"));
     }
 
     fn perform_targets(
@@ -483,47 +493,41 @@ impl App {
         targets: &[TargetName],
         mut operation: impl FnMut(TargetName) -> anyhow::Result<String>,
     ) {
-        let mut results = Vec::new();
-        let mut failed = Vec::new();
+        let mut batch = Batch::<String>::default();
         let shared = self.shares_project_files();
         let mut providers = std::collections::HashSet::new();
         for &target in targets {
-            if shared && !providers.insert(target.provider()) {
-                results.push(format!("{target}: プロジェクトで共有済み"));
-                continue;
-            }
-            let label = self.target_label(target);
-            match operation(target) {
-                Ok(detail) => results.push(format!("{label}  {detail}")),
-                Err(error) => {
-                    results.push(format!("{label}  失敗 ({error:#})"));
-                    failed.push(label);
-                }
-            }
+            let result = if shared && !providers.insert(target.provider()) {
+                Ok("プロジェクトで共有済み".to_owned())
+            } else {
+                operation(target)
+            };
+            batch.push(Some(target), action, result.map(Some));
         }
-        self.status_message = Some(if results.is_empty() {
+        let summary = if targets.is_empty() {
             format!("{action}  配布先がないため変更はありません。")
-        } else if failed.is_empty() {
-            format!("{action}; {}", results.join("; "))
+        } else if batch.has_failures() {
+            format!("失敗した処理  {action}")
         } else {
-            format!(
-                "失敗した処理  {action}; {}; 再試行の対象  {}",
-                results.join("; "),
-                failed.join(",")
-            )
-        });
+            action.to_owned()
+        };
+        self.outcome = Some(Outcome::batch(
+            summary,
+            batch,
+            |target| self.target_label(target),
+            false,
+        ));
         self.refresh_after_action();
     }
 
     pub(super) fn refresh_after_action(&mut self) {
-        // A refresh failure must not hide the action's failure or partial completion.
-        let action_message = self.status_message.take();
-        self.refresh();
-        self.status_message = match (action_message, self.status_message.take()) {
-            (Some(action), Some(refresh)) => Some(format!("{action}. Refresh: {refresh}")),
-            (action, refresh) => action.or(refresh),
+        if let Err(error) = self.refresh() {
+            if let Some(action) = self.outcome.as_mut() {
+                action.append_error(format!("Refresh: {error}"));
+            } else {
+                self.outcome = Some(Outcome::failure(error.to_string()));
+            }
         }
-        .map(|message| crate::core::redact::redact_text(&message));
     }
 
     fn apply_changes(&mut self, targets: &[TargetName]) {
@@ -535,7 +539,7 @@ impl App {
                     return self.no_selection();
                 };
                 if mcp.plugin.is_some() {
-                    self.status_message = Some("This MCP is managed by a plugin; use the Plugins tab to change its installation".into());
+                    self.outcome = Some(Outcome::notice("This MCP is managed by a plugin; use the Plugins tab to change its installation"));
                     return;
                 }
                 self.perform_targets(
@@ -599,9 +603,9 @@ impl App {
                 };
                 self.pending_editor_file = self.skill_editor_path(&skill.name);
                 if self.pending_editor_file.is_none() {
-                    self.status_message = Some(
-                        "Error: no editable SKILL.md in the catalog or configured targets".into(),
-                    );
+                    self.outcome = Some(Outcome::failure(
+                        "Error: no editable SKILL.md in the catalog or configured targets",
+                    ));
                 }
             }
             ActiveTab::Mcp => {
@@ -609,7 +613,7 @@ impl App {
                     return self.no_selection();
                 };
                 if mcp.plugin.is_some() {
-                    self.status_message = Some("This MCP is managed by a plugin; edit the plugin source and update it from the Plugins tab".into());
+                    self.outcome = Some(Outcome::notice("This MCP is managed by a plugin; edit the plugin source and update it from the Plugins tab"));
                     return;
                 }
                 let targets: Vec<_> = self
@@ -620,12 +624,13 @@ impl App {
                     .collect();
                 match targets.as_slice() {
                     [] => {
-                        self.status_message =
-                            Some("No configured target contains this MCP; no changes made".into())
+                        self.outcome = Some(Outcome::failure(
+                            "No configured target contains this MCP; no changes made",
+                        ))
                     }
                     [target] => self.prepare_mcp_editor(*target),
                     _ => {
-                        self.status_message = None;
+                        self.outcome = None;
                         self.target_index = 0;
                         self.pending_edit_targets = targets;
                     }
@@ -650,7 +655,8 @@ impl App {
                     .map(|relative| dir.join(relative))
                     .find(|path| path.is_file());
                 if self.pending_editor_file.is_none() {
-                    self.status_message = Some("Error: no editable plugin manifest found".into());
+                    self.outcome =
+                        Some(Outcome::failure("Error: no editable plugin manifest found"));
                 }
             }
             ActiveTab::Doctor => {}
@@ -681,12 +687,12 @@ impl App {
         match result {
             Ok(editor) => {
                 self.pending_editor_file = Some(editor.file.path().to_path_buf());
-                self.status_message = Some(format!("Editing MCP recipe for {target}; validated changes will be applied through the provider adapter"));
+                self.outcome = Some(Outcome::notice(format!("Editing MCP recipe for {target}; validated changes will be applied through the provider adapter")));
                 self.pending_mcp_editor = Some(editor);
             }
             Err(error) => {
-                self.status_message = Some(crate::core::redact::redact_text(&format!(
-                    "Error opening MCP editor: {error:#}"
+                self.outcome = Some(Outcome::failure(crate::core::redact::redact_text(
+                    &format!("Error opening MCP editor: {error:#}"),
                 )))
             }
         }
@@ -702,9 +708,9 @@ impl App {
                 Ok(format!("Editor closed successfully: {}", file.display()))
             }
         });
-        self.status_message = Some(match result {
-            Ok(message) => message,
-            Err(error) => format!("Error editing: {error:#}"),
+        self.outcome = Some(match result {
+            Ok(message) => Outcome::notice(message),
+            Err(error) => Outcome::failure(format!("Error editing: {error:#}")),
         });
         self.refresh_after_action();
     }
@@ -716,9 +722,9 @@ impl App {
             let Some(plugin) = self.selected_plugin().cloned() else {
                 return self.no_selection();
             };
-            self.status_message = Some(match crate::core::plugin::plugin_update(&root, &plugin.id, &targets) {
-                    Ok(result) => format!("Plugin {}: {}", plugin.id, result.message),
-                    Err(error) => format!("プラグイン {} の更新に失敗しました。一部は反映済みの可能性があります。{error:#}", plugin.id),
+            self.outcome = Some(match crate::core::plugin::plugin_update(&root, &plugin.id, &targets) {
+                    Ok(result) => Outcome::notice(format!("Plugin {}: {}", plugin.id, result.message)),
+                    Err(error) => Outcome::failure(format!("プラグイン {} の更新に失敗しました。一部は反映済みの可能性があります。{error:#}", plugin.id)),
                 });
             self.refresh_after_action();
         }
@@ -752,18 +758,17 @@ impl App {
                         matches!(check.status, CheckStatus::Error | CheckStatus::Warning)
                     })
                     .count();
-                self.status_message = Some(format!(
-                    "修復済み {}件; 残っている警告・エラー {}件",
-                    report.fixed_count, remaining
-                ));
+                let mut outcome = Outcome::notice(format!("修復済み {}件", report.fixed_count));
+                outcome.add(format!("残っている警告・エラー {remaining}件"));
+                self.outcome = Some(outcome);
                 self.refresh_after_action();
                 self.doctor_report = Some(report);
                 self.select(self.index());
             }
             Err(error) => {
-                self.status_message = Some(format!(
+                self.outcome = Some(Outcome::failure(format!(
                     "修復に失敗しました。一部は反映済みの可能性があります。{error:#}"
-                ));
+                )));
                 self.refresh_after_action();
             }
         }
@@ -804,8 +809,9 @@ impl App {
         match self.rows().get(self.index()) {
             None if self.marked.is_empty() => return self.no_selection(),
             Some(Row::Mcp(m)) if m.plugin.is_some() => {
-                self.status_message =
-                    Some("プラグインが管理しています。3 でプラグインを開いてください。".into());
+                self.outcome = Some(Outcome::notice(
+                    "プラグインが管理しています。3 でプラグインを開いてください。",
+                ));
                 return;
             }
             _ => {}
@@ -813,7 +819,7 @@ impl App {
         self.target_index = 0;
         self.editing = true;
         self.preview_scroll = 0;
-        self.status_message = None;
+        self.outcome = None;
     }
 
     pub(super) fn leave_targets(&mut self) {
@@ -846,10 +852,10 @@ impl App {
                     return self.mark_destinations(&[t]);
                 }
                 if self.unavailable(t) {
-                    self.status_message = Some("この配布先はホームでのみ設定できます。".into());
+                    self.outcome = Some(Outcome::notice("この配布先はホームでのみ設定できます。"));
                     return;
                 }
-                self.status_message = None;
+                self.outcome = None;
                 if let Some(pos) = self.changes.iter().position(|&v| v == t) {
                     self.changes.remove(pos);
                 } else {
@@ -858,13 +864,14 @@ impl App {
             }
             (_, _, Enter) if !self.changes.is_empty() => self.show(Overlay::Apply),
             (_, _, Enter) => {
-                self.status_message =
-                    Some("変更はありません。Space でチェックを切り替えます。".into())
+                self.outcome = Some(Outcome::notice(
+                    "変更はありません。Space でチェックを切り替えます。",
+                ))
             }
             (_, _, Esc | Left) | (true, _, Char('b' | 'g')) | (false, false, Char('q')) => {
                 if self.changes.is_empty() {
                     self.leave_targets();
-                    self.status_message = None;
+                    self.outcome = None;
                 } else {
                     self.show(Overlay::Discard);
                 }
@@ -894,7 +901,7 @@ impl App {
         }
         if matches!(panel, Overlay::Save | Overlay::Sets) {
             if let Err(e) = self.local_key(panel, key) {
-                self.status_message = Some(format!("失敗  {e:#}"));
+                self.outcome = Some(Outcome::failure(format!("失敗  {e:#}")));
                 self.show(Overlay::Result);
             }
             return;
@@ -920,7 +927,7 @@ impl App {
                             self.write_set(panel == Overlay::DeleteSet)
                         };
                         if let Err(e) = outcome {
-                            self.status_message = Some(format!("失敗  {e:#}"));
+                            self.outcome = Some(Outcome::failure(format!("失敗  {e:#}")));
                         }
                     }
                     Overlay::Apply => {
@@ -930,14 +937,11 @@ impl App {
                     }
                     Overlay::Discard => {
                         self.leave_targets();
-                        self.status_message = Some(
-                            if self.marked.is_empty() {
-                                "選択を取り消しました。設定は変わっていません。"
-                            } else {
-                                "配布先の選択だけを取り消しました。"
-                            }
-                            .into(),
-                        );
+                        self.outcome = Some(Outcome::notice(if self.marked.is_empty() {
+                            "選択を取り消しました。設定は変わっていません。"
+                        } else {
+                            "配布先の選択だけを取り消しました。"
+                        }));
                         return;
                     }
                     Overlay::Remove => self.delete_plugin(),
@@ -1028,7 +1032,7 @@ impl App {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if cancel {
             self.pending_edit_targets.clear();
-            self.status_message = Some("編集を取り消しました。".into());
+            self.outcome = Some(Outcome::notice("編集を取り消しました。"));
         } else if matches!(key.code, Up | Down) || (ctrl && matches!(key.code, Char('n' | 'p'))) {
             let count = self.pending_edit_targets.len();
             let forward = matches!(key.code, Down | Char('n'));
@@ -1044,7 +1048,7 @@ impl App {
                     self.pending_edit_targets.clear();
                     self.prepare_mcp_editor(target);
                 } else {
-                    self.status_message = Some(format!("{target} has no selected MCP in the configured targets; choose another target or Esc"));
+                    self.outcome = Some(Outcome::failure(format!("{target} has no selected MCP in the configured targets; choose another target or Esc")));
                 }
             }
         }
@@ -1058,8 +1062,8 @@ impl App {
             if self.expanded {
                 self.expanded = false;
                 self.preview_scroll = 0;
-            } else if self.status_message.is_some() {
-                self.status_message = None;
+            } else if self.outcome.is_some() {
+                self.outcome = None;
             } else if !self.search_query.is_empty() || self.filter != Filter::All {
                 self.search_query.clear();
                 self.filter = Filter::All;
@@ -1083,8 +1087,8 @@ impl App {
                     self.begin_targets();
                 }
                 (true, _, Char('l')) => {
-                    self.status_message = None;
-                    self.refresh();
+                    self.outcome = None;
+                    self.reload();
                 }
                 _ => {}
             }
@@ -1099,7 +1103,7 @@ impl App {
         match code {
             Char('q') => self.running = false,
             Char('?') => self.show(Overlay::Help),
-            Char('!') if self.status_message.is_some() => self.show(Overlay::Result),
+            Char('!') if self.outcome.is_some() => self.show(Overlay::Result),
             Tab | BackTab | Char('1'..='4') => {
                 let count = ActiveTab::ALL.len();
                 let idx = match code {
@@ -1108,12 +1112,12 @@ impl App {
                     _ => (self.active_tab as usize + 1) % count,
                 };
                 if let Err(e) = self.save_position() {
-                    self.status_message = Some(e.to_string());
+                    self.outcome = Some(Outcome::failure(e.to_string()));
                     return;
                 }
                 self.switch(ActiveTab::ALL[idx]);
                 if let Err(e) = self.restore_position() {
-                    self.status_message = Some(e.to_string());
+                    self.outcome = Some(Outcome::failure(e.to_string()));
                 }
             }
             Char('H' | 'S') => self.toggle_scope(),
@@ -1162,8 +1166,9 @@ impl App {
                 self.begin_targets();
             }
             Char('e') if !self.marked.is_empty() => {
-                self.status_message =
-                    Some("一括配布は → で配布先へ。個別編集は選択を外してください。".into());
+                self.outcome = Some(Outcome::notice(
+                    "一括配布は → で配布先へ。個別編集は選択を外してください。",
+                ));
             }
             Right | Enter | Char(' ') if !doctor => {
                 self.expanded = false;
@@ -1276,7 +1281,7 @@ pub fn run_tui_tab(
     let mut app = App::new(project_root.to_path_buf(), targets.to_vec());
     app.switch(tab);
     if let Err(error) = app.restore_position() {
-        app.status_message = Some(format!("表示の復元に失敗  {error}"));
+        app.outcome = Some(Outcome::failure(format!("表示の復元に失敗  {error}")));
     }
 
     while app.running {

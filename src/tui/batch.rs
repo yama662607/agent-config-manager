@@ -1,5 +1,6 @@
 //! Bulk selection. Marks use catalog names, never filtered row offsets.
 use super::app::App;
+use super::Outcome;
 use crate::adapters::grok::is_skill_path_registered;
 use crate::core::skill::deployment::tracked::Action;
 use crate::paths::{get_agent_mcp_config_path, get_catalog_skills_dir};
@@ -18,10 +19,12 @@ impl App {
             .map(|(_, skill)| skill.name.clone())
             .collect();
         if names.is_empty() {
-            self.status_message = Some("一括配布できるカタログ内のスキルがありません。".into());
+            self.outcome = Some(Outcome::notice(
+                "一括配布できるカタログ内のスキルがありません。",
+            ));
             return;
         }
-        self.status_message = None;
+        self.outcome = None;
         if names.iter().all(|name| self.marked.contains(name)) {
             for name in names {
                 self.marked.remove(&name);
@@ -64,7 +67,7 @@ impl App {
 
     pub(super) fn mark_destinations(&mut self, targets: &[TargetName]) {
         let mut eligible = vec![];
-        self.status_message = None;
+        self.outcome = None;
         if let [t] = targets {
             if self.changes.contains(t) {
                 self.changes.retain(|item| item != t);
@@ -80,13 +83,16 @@ impl App {
             } else {
                 Ok(())
             } {
-                self.status_message = Some(format!("{}  {error}", self.target_label(target)));
+                self.outcome = Some(Outcome::failure(format!(
+                    "{}  {error}",
+                    self.target_label(target)
+                )));
             } else {
                 eligible.push(target);
             }
         }
         if eligible.is_empty() {
-            self.status_message
+            self.outcome
                 .get_or_insert_with(|| "この操作の対象はありません。".into());
         } else if eligible.iter().all(|t| self.changes.contains(t)) {
             self.changes.retain(|t| !eligible.contains(t));

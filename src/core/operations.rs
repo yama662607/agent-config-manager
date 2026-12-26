@@ -7,9 +7,9 @@ use serde_json::{json, Map, Value};
 use std::fmt;
 
 #[derive(Debug, Clone, Serialize)]
-struct Failure {
+pub(crate) struct Failure {
     code: &'static str,
-    message: String,
+    pub(crate) message: String,
 }
 
 impl Failure {
@@ -22,20 +22,20 @@ impl Failure {
 }
 
 #[derive(Debug, Clone, Serialize)]
-struct Item {
+pub(crate) struct Item<T = Value> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    target: Option<TargetName>,
-    resource: String,
+    pub(crate) target: Option<TargetName>,
+    pub(crate) resource: String,
     #[serde(flatten)]
-    result: ItemResult,
+    pub(crate) result: ItemResult<T>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
-enum ItemResult {
+pub(crate) enum ItemResult<T = Value> {
     Success {
         #[serde(skip_serializing_if = "Option::is_none")]
-        detail: Option<Value>,
+        detail: Option<T>,
     },
     Failed {
         error: Failure,
@@ -193,18 +193,22 @@ impl fmt::Display for OperationFailure {
 impl std::error::Error for OperationFailure {}
 
 #[derive(Default)]
-struct Batch {
-    results: Vec<Item>,
+pub(crate) struct Batch<T = Value> {
+    pub(crate) results: Vec<Item<T>>,
     retry_targets: Vec<String>,
     retry_resources: Vec<String>,
 }
 
-impl Batch {
-    fn push(
+impl<T> Batch<T> {
+    pub(crate) fn has_failures(&self) -> bool {
+        !self.retry_resources.is_empty()
+    }
+
+    pub(crate) fn push(
         &mut self,
         target: Option<TargetName>,
         resource: &str,
-        result: anyhow::Result<Option<Value>>,
+        result: anyhow::Result<Option<T>>,
     ) {
         let result = match result {
             Ok(detail) => ItemResult::Success { detail },
@@ -232,9 +236,11 @@ impl Batch {
             result,
         });
     }
+}
 
+impl Batch {
     fn report(self, operation: String, resource: Option<String>, message: &str) -> Envelope {
-        let ok = self.retry_resources.is_empty();
+        let ok = !self.has_failures();
         let retry_resources = resource.is_none().then_some(self.retry_resources);
         Envelope {
             ok,

@@ -134,10 +134,7 @@ fn persist_catalog(raw: &Value) -> anyhow::Result<()> {
             for (id, entry) in entries {
                 if let Some(added) = entry.get("addedAt").and_then(Value::as_str) {
                     update_skill_metadata(id, |meta| {
-                        meta.as_object_mut()
-                            .context("Skill metadata must be an object")?
-                            .entry("installedAt")
-                            .or_insert_with(|| json!(added));
+                        meta.installed_at.get_or_insert_with(|| added.to_owned());
                         Ok(())
                     })?;
                 }
@@ -210,7 +207,7 @@ pub fn load_catalog() -> anyhow::Result<CatalogFile> {
                     description: frontmatter.description,
                     path: format!("skills/{id}"),
                     added_at,
-                    tags: meta.map(|m| m.tags.clone()).unwrap_or_default(),
+                    tags: meta.and_then(|m| m.tags.clone()).unwrap_or_default(),
                     license: frontmatter.license,
                 },
             );
@@ -276,10 +273,8 @@ pub fn add_skill(id: &str, content: &str) -> anyhow::Result<SkillCatalogEntry> {
         content.as_bytes(),
     )?;
     update_skill_metadata(id, |meta| {
-        meta.as_object_mut()
-            .context("Invalid skill metadata")?
-            .entry("installedAt")
-            .or_insert_with(|| json!(chrono::Utc::now().to_rfc3339()));
+        meta.installed_at
+            .get_or_insert_with(|| chrono::Utc::now().to_rfc3339());
         Ok(())
     })?;
     get_skill(id)?.context("Skill was not registered")

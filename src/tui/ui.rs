@@ -287,7 +287,7 @@ fn list(f: &mut Frame, app: &mut App, area: Rect) {
             };
             let (mark, tint) = match row {
                 Row::Skill(s) if app.marked.contains(&s.name) => ("[x] ", MINT),
-                Row::Skill(s) if s.source == "catalog" => ("[ ] ", DIM),
+                Row::Skill(s) if s.source == crate::types::ResourceSource::Catalog => ("[ ] ", DIM),
                 Row::Skill(_) => ("    ", DIM),
                 _ => ("", DIM),
             };

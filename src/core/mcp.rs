@@ -5,7 +5,8 @@ use crate::adapters::{
 use crate::catalog::store::{add_mcp, get_mcp, list_mcps};
 use crate::paths::{get_agent_mcp_config_path, warn_unsupported_scope};
 use crate::types::{
-    McpCatalogEntry, McpRecipe, McpStatus, McpWorkspaceStatus, TargetName, TransportType,
+    McpCatalogEntry, McpRecipe, McpState, McpStatus, McpWorkspaceStatus, ResourceSource,
+    TargetName, TransportType,
 };
 use anyhow::{bail, Context};
 use std::collections::HashMap;
@@ -131,15 +132,15 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
             let recipe = info.recipe.unwrap_or_default();
             let found = match_entry(&catalog, &name, &recipe);
             let state = if !info.enabled {
-                "disabled"
+                McpState::Disabled
             } else if let Some(entry) = found {
                 if recipes_match(&entry.recipe, &recipe) {
-                    "synced"
+                    McpState::Synced
                 } else {
-                    "differs"
+                    McpState::Differs
                 }
             } else {
-                "inline"
+                McpState::Inline
             };
             let name = found.map(|entry| entry.id.clone()).unwrap_or(name);
             let entry = server_map.entry(name.clone()).or_insert_with(|| McpStatus {
@@ -147,7 +148,11 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
                 enabled: false,
                 targets: Vec::new(),
                 recipe: recipe.clone(),
-                source: if found.is_some() { "catalog" } else { "inline" }.into(),
+                source: if found.is_some() {
+                    ResourceSource::Catalog
+                } else {
+                    ResourceSource::Inline
+                },
                 catalog: found.map(|entry| entry.recipe.clone()),
                 state: HashMap::new(),
                 deployed: HashMap::new(),
@@ -155,7 +160,7 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
             });
             entry.enabled |= info.enabled;
             entry.targets.push(target);
-            entry.state.insert(target, state.into());
+            entry.state.insert(target, state);
             entry.deployed.insert(target, recipe);
         }
     }
@@ -167,12 +172,13 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
         let info = crate::core::plugin::parse_plugin_dir(source)?;
         for (name, recipe) in info.mcp_servers {
             if let Some(server) = server_map.get_mut(&name) {
-                if server.source == "inline" && recipes_match(&server.recipe, &recipe) {
-                    server.source = "plugin".into();
+                if server.source == ResourceSource::Inline && recipes_match(&server.recipe, &recipe)
+                {
+                    server.source = ResourceSource::Plugin;
                     server.plugin = Some(plugin.id.clone());
                     for state in server.state.values_mut() {
-                        if state == "inline" {
-                            *state = "plugin".into();
+                        if *state == McpState::Inline {
+                            *state = McpState::Plugin;
                         }
                     }
                 }
@@ -185,13 +191,13 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
                         enabled: true,
                         targets: plugin.targets.clone(),
                         recipe: recipe.clone(),
-                        source: "plugin".into(),
+                        source: ResourceSource::Plugin,
                         catalog: None,
                         plugin: Some(plugin.id.clone()),
                         state: plugin
                             .targets
                             .iter()
-                            .map(|target| (*target, "plugin".into()))
+                            .map(|target| (*target, McpState::Plugin))
                             .collect(),
                         deployed: plugin
                             .targets
@@ -206,10 +212,7 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
     let mut servers: Vec<_> = server_map.into_values().collect();
     for server in &mut servers {
         for &target in targets {
-            server
-                .state
-                .entry(target)
-                .or_insert_with(|| "missing".into());
+            server.state.entry(target).or_insert(McpState::Missing);
         }
     }
     servers.sort_by(|a, b| a.name.cmp(&b.name));
@@ -368,7 +371,7 @@ pub fn mcp_update(
     let mut candidates = Vec::new();
     let mut found = name.is_none();
     for server in status.servers {
-        if server.source == "plugin" {
+        if server.source == ResourceSource::Plugin {
             continue;
         }
         let entry = match_entry(&entries, &server.name, &server.recipe);

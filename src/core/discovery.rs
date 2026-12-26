@@ -314,7 +314,34 @@ pub fn scan_import(root: &Path, targets: &[TargetName], dry_run: bool) -> anyhow
     Ok(json!({"dryRun": dry_run, "imported": imported}))
 }
 
-pub fn plugin_drift() -> anyhow::Result<Value> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriftState {
+    Current,
+    Changed,
+    Missing,
+}
+
+impl DriftState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Changed => "changed",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// A catalog plugin compared with the directory it was imported from.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginDrift {
+    pub name: String,
+    pub state: DriftState,
+    pub source_path: PathBuf,
+}
+
+pub fn plugin_drift() -> anyhow::Result<Vec<PluginDrift>> {
     let mut drift = Vec::new();
     for id in catalog_plugin_ids()? {
         let meta = plugin_metadata(&id)?;
@@ -326,16 +353,20 @@ pub fn plugin_drift() -> anyhow::Result<Value> {
                 None
             };
             let state = if digest.is_none() {
-                "missing"
+                DriftState::Missing
             } else if digest.as_deref() == meta.get("sourceDigest").and_then(Value::as_str) {
-                "current"
+                DriftState::Current
             } else {
-                "changed"
+                DriftState::Changed
             };
-            drift.push(json!({"name": id, "state": state, "sourcePath": source}));
+            drift.push(PluginDrift {
+                name: id,
+                state,
+                source_path: source,
+            });
         }
     }
-    Ok(json!(drift))
+    Ok(drift)
 }
 
 pub fn source_origin(path: &Path) -> (Option<String>, Option<String>) {

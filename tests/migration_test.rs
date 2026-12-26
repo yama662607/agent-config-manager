@@ -327,3 +327,31 @@ fn doctor_names_a_skill_copy_that_cannot_be_read() {
     );
     assert!(!text.contains("codex/beta: cannot"), "{text}");
 }
+
+#[test]
+fn skill_metadata_edits_keep_unknown_fields_and_comments() {
+    let f = Fixture::new();
+    let source = f.skill("alpha");
+    f.ok(&["-g", "skill", "import", source.to_str().unwrap()]);
+    let path = f.catalog.join("skills-metadata.toml");
+    let before =
+        "[skills.alpha]\n# why it is here\nreviewed = 2026-01-02T03:04:05Z\nowner = \"docs\"\n";
+    write(&path, before);
+    f.ok(&["-g", "skill", "meta", "alpha", "--tags", "", "--pin"]);
+    let after = fs::read_to_string(&path).unwrap();
+    for line in before.lines().chain(["tags = []", "pinned = true"]) {
+        assert!(after.lines().any(|kept| kept == line), "{line}: {after}");
+    }
+
+    // Metadata of the wrong type stops an import before it replaces the skill.
+    let malformed = after.replace("pinned = true", "pinned = \"yes\"");
+    write(&path, &malformed);
+    write(&source.join("SKILL.md"), "replacement");
+    let output = f.run(&["-g", "skill", "import", source.to_str().unwrap(), "--force"]);
+    assert!(!output.status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), malformed);
+    assert_ne!(
+        fs::read_to_string(f.catalog.join("skills/alpha/SKILL.md")).unwrap(),
+        "replacement"
+    );
+}

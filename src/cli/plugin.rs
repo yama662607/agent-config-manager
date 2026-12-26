@@ -97,7 +97,7 @@ pub fn run(ctx: &ContextOptions, args: PluginArgs) -> anyhow::Result<()> {
         PluginSubcommands::Repair { apply } => ctx.output(plugin_repair(apply)?),
         PluginSubcommands::Doctor => {
             let findings = plugin_drift()?;
-            let failed = findings.as_array().is_some_and(|values| values.iter().any(|v| v["state"] == "missing"));
+            let failed = findings.iter().any(|plugin| plugin.state == DriftState::Missing);
             ctx.output(findings)?;
             if failed { bail!("Plugin sources are missing; run plugin discover and repair"); }
             Ok(())

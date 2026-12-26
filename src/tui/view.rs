@@ -3,8 +3,8 @@
 use super::app::{ActiveTab, App};
 use crate::core::doctor::{CheckStatus, DiagnosticCheck};
 use crate::types::{
-    McpStatus, PluginPlacementState as P, PluginStatus, SkillPlacementState as S, SkillStatus,
-    TargetName,
+    McpState, McpStatus, PluginPlacementState as P, PluginStatus, SkillPlacementState as S,
+    SkillStatus, TargetName,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -66,10 +66,7 @@ impl<'a> Row<'a> {
     pub fn installed(self, t: TargetName) -> bool {
         match self {
             Self::Skill(s) => s.targets.contains(&t),
-            Self::Mcp(m) => m
-                .state
-                .get(&t)
-                .is_some_and(|state| !matches!(state.as_str(), "missing" | "disabled")),
+            Self::Mcp(m) => m.state.get(&t).is_some_and(|state| state.is_active()),
             Self::Plugin(p) => p.targets.contains(&t),
             Self::Check(_) => false,
         }
@@ -81,7 +78,7 @@ impl<'a> Row<'a> {
                 .placement
                 .values()
                 .any(|v| matches!(v, S::BrokenLink | S::CopyStale)),
-            Self::Mcp(m) => m.state.values().any(|v| v == "differs"),
+            Self::Mcp(m) => m.state.values().any(|v| *v == McpState::Differs),
             Self::Plugin(p) => p.placement.values().any(|v| *v == P::Broken),
             Self::Check(c) => matches!(c.status, CheckStatus::Error | CheckStatus::Warning),
         }
@@ -122,12 +119,12 @@ impl<'a> Row<'a> {
                 Some(S::Unlinked) => ('~', "個別管理"),
                 _ => ('-', "未導入"),
             },
-            Self::Mcp(m) => match m.state.get(&target).map(String::as_str) {
-                Some("synced") => ('+', "同期済み"),
-                Some("inline") => ('I', "個別設定"),
-                Some("disabled") => ('~', "無効"),
-                Some("differs") => ('!', "設定差分"),
-                _ => ('-', "未設定"),
+            Self::Mcp(m) => match m.state.get(&target) {
+                Some(McpState::Synced) => ('+', "同期済み"),
+                Some(McpState::Inline) => ('I', "個別設定"),
+                Some(McpState::Disabled) => ('~', "無効"),
+                Some(McpState::Differs) => ('!', "設定差分"),
+                Some(McpState::Plugin | McpState::Missing) | None => ('-', "未設定"),
             },
             Self::Plugin(p) => match p.placement.get(&target) {
                 Some(P::NativeLinked) => ('+', "導入記録あり"),
@@ -176,7 +173,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::McpRecipe;
+    use crate::types::{McpRecipe, ResourceSource};
     use std::collections::HashMap;
 
     #[test]
@@ -186,8 +183,8 @@ mod tests {
             enabled: true,
             targets: vec![TargetName::Codex],
             recipe: McpRecipe::default(),
-            source: "catalog".into(),
-            state: HashMap::from([(TargetName::Codex, "differs".into())]),
+            source: ResourceSource::Catalog,
+            state: HashMap::from([(TargetName::Codex, McpState::Differs)]),
             deployed: HashMap::new(),
             catalog: None,
             plugin: Some("Toolbox".into()),

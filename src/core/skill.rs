@@ -9,7 +9,9 @@ use crate::paths::{
     get_agent_mcp_config_path, get_agent_skills_dir, get_catalog_skill_dir, get_catalog_skills_dir,
     get_skill_path, home_dir,
 };
-use crate::types::{SkillPlacementState, SkillStatus, SkillWorkspaceStatus, TargetName};
+use crate::types::{
+    ResourceSource, SkillPlacementState, SkillStatus, SkillWorkspaceStatus, TargetName,
+};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -50,7 +52,7 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
                 name: cat.id,
                 enabled: false,
                 targets: Vec::new(),
-                source: "catalog".to_string(),
+                source: ResourceSource::Catalog,
                 placement: HashMap::new(),
             },
         );
@@ -80,7 +82,7 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
                             name: name.clone(),
                             enabled: false,
                             targets: Vec::new(),
-                            source: "inline".into(),
+                            source: ResourceSource::Inline,
                             placement: HashMap::new(),
                         });
                     if !disabled {
@@ -120,9 +122,9 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
                             enabled: false,
                             targets: Vec::new(),
                             source: if catalog_skills.contains(&name) {
-                                "catalog".to_string()
+                                ResourceSource::Catalog
                             } else {
-                                "inline".to_string()
+                                ResourceSource::Inline
                             },
                             placement: HashMap::new(),
                         });

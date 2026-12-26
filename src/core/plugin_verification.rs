@@ -13,6 +13,7 @@ use crate::paths::{
 use crate::storage::object_at;
 use crate::types::TargetName;
 use anyhow::{bail, Context};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -236,7 +237,58 @@ fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn observe(root: &Path, id: &str, target: TargetName, listing: &Listing) -> Value {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ObservedState {
+    Unknown,
+    Missing,
+    Disabled,
+    Installed,
+}
+
+/// What a provider's own listing says about one plugin.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Observation {
+    pub state: ObservedState,
+    /// `None` when the provider's answer does not settle it.
+    pub installed: Option<bool>,
+    pub enabled: Option<bool>,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    candidate_present: Option<bool>,
+}
+
+impl Observation {
+    fn new(state: ObservedState, installed: Option<bool>, reason: &str) -> Self {
+        Self {
+            state,
+            installed,
+            enabled: None,
+            reason: reason.into(),
+            identity: None,
+            candidate_present: None,
+        }
+    }
+}
+
+/// An observation next to what acm has recorded for the same target.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetReport {
+    #[serde(flatten)]
+    observed: Observation,
+    target: TargetName,
+    recorded: bool,
+    recorded_enabled: Value,
+    reconciled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reconcile_error: Option<String>,
+}
+
+fn observe(root: &Path, id: &str, target: TargetName, listing: &Listing) -> Observation {
     let selector = format!("{id}@{MARKETPLACE}");
     let expected_source = get_catalog_dir().join("marketplace/plugins").join(id);
     let mut matches = Vec::new();
@@ -300,14 +352,34 @@ fn observe(root: &Path, id: &str, target: TargetName, listing: &Listing) -> Valu
         }
     }
     if ambiguous || matches.len() > 1 {
-        return json!({"state":"unknown","installed":null,"enabled":null,"candidatePresent":true,"reason":"Native listing contains an ambiguous same-name/source/scope identity; ACM records were retained"});
+        return Observation {
+            candidate_present: Some(true),
+            ..Observation::new(ObservedState::Unknown, None, "Native listing contains an ambiguous same-name/source/scope identity; ACM records were retained")
+        };
     }
     let Some(entry) = matches.first() else {
-        return json!({"state":"missing","installed":false,"enabled":null,"reason":"Successful complete provider listing contains no matching installation"});
+        return Observation::new(
+            ObservedState::Missing,
+            Some(false),
+            "Successful complete provider listing contains no matching installation",
+        );
     };
     let enabled = entry.get("enabled").and_then(Value::as_bool);
-    json!({"state":if enabled == Some(false) {"disabled"} else {"installed"},"installed":true,"enabled":enabled,
-        "identity":selector,"reason":if enabled.is_some() {"Native provider confirmed identity and enabled state"} else {"Native provider confirmed installation; enabled state is not exposed by this listing"}})
+    let state = if enabled == Some(false) {
+        ObservedState::Disabled
+    } else {
+        ObservedState::Installed
+    };
+    let reason = if enabled.is_some() {
+        "Native provider confirmed identity and enabled state"
+    } else {
+        "Native provider confirmed installation; enabled state is not exposed by this listing"
+    };
+    Observation {
+        enabled,
+        identity: Some(selector),
+        ..Observation::new(state, Some(true), reason)
+    }
 }
 
 /// A targeted ownership check for an installer that reports an existing local deployment.
@@ -315,7 +387,7 @@ pub(crate) fn observe_provider_plugin(
     root: &Path,
     id: &str,
     target: TargetName,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<Observation> {
     validate_plugin_id(id)?;
     let raw = bounded_provider_command(
         target,
@@ -455,26 +527,29 @@ pub fn verify_plugins(
                         .get("installedFor")
                         .and_then(Value::as_array)
                         .is_some_and(|values| values.contains(&json!(target)));
-            let mut observation = match &listings[target.as_str()] {
+            let observed = match &listings[target.as_str()] {
                 Ok(listing) => observe(root, &id, target, listing),
-                Err(reason) => {
-                    json!({"state":"unknown","installed":null,"enabled":null,"reason":reason})
-                }
+                Err(reason) => Observation::new(ObservedState::Unknown, None, reason),
             };
-            observation["target"] = json!(target);
-            observation["recorded"] = json!(recorded);
-            observation["recordedEnabled"] = metadata
-                .get("nativeInstallations")
-                .and_then(|v| v.get(&key))
-                .and_then(|v| v.get("enabled"))
-                .cloned()
-                .unwrap_or(Value::Null);
-            observation["reconciled"] = json!(false);
-            if observation["state"] == "unknown" {
+            let mut report = TargetReport {
+                observed,
+                target,
+                recorded,
+                recorded_enabled: metadata
+                    .get("nativeInstallations")
+                    .and_then(|v| v.get(&key))
+                    .and_then(|v| v.get("enabled"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                reconciled: false,
+                reconcile_error: None,
+            };
+            let observed = &report.observed;
+            if observed.state == ObservedState::Unknown {
                 retry.insert(target.as_str());
-            } else if reconcile && (recorded || observation["installed"] == true) {
+            } else if reconcile && (recorded || observed.installed == Some(true)) {
                 let mutation = update_metadata(&id, |entry| {
-                    if observation["installed"] == false {
+                    if observed.installed == Some(false) {
                         // An absent, unrecorded resource must not create metadata merely by verification.
                         if let Some(installs) = entry
                             .get_mut("nativeInstallations")
@@ -499,9 +574,8 @@ pub fn verify_plugins(
                             .context("Invalid native installation metadata")?;
                         installation
                             .insert("verifiedAt".into(), json!(chrono::Utc::now().to_rfc3339()));
-                        installation
-                            .insert("verificationState".into(), observation["state"].clone());
-                        if let Some(enabled) = observation["enabled"].as_bool() {
+                        installation.insert("verificationState".into(), json!(observed.state));
+                        if let Some(enabled) = observed.enabled {
                             installation.insert("enabled".into(), json!(enabled));
                             if enabled {
                                 installation.remove("activationPending");
@@ -511,21 +585,21 @@ pub fn verify_plugins(
                         // expose it. A new unknown observation must not imply enabled=true.
                         installation.insert(
                             "verifiedEnabledKnown".into(),
-                            json!(observation["enabled"].is_boolean()),
+                            json!(observed.enabled.is_some()),
                         );
                     }
                     Ok(())
                 });
                 // Only a confirmed installation or an existing record needs a write.
                 match mutation {
-                    Ok(()) => observation["reconciled"] = json!(true),
+                    Ok(()) => report.reconciled = true,
                     Err(error) => {
-                        observation["reconcileError"] = json!(redact_text(&error.to_string()));
+                        report.reconcile_error = Some(redact_text(&error.to_string()));
                         retry.insert(target.as_str());
                     }
                 }
             }
-            observations.push(observation);
+            observations.push(report);
         }
         reports.push(json!({"id":id,"targets":observations}));
     }

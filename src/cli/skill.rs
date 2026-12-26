@@ -5,7 +5,7 @@ use crate::core::placement::SkillPlacementMode;
 use crate::core::skill::*;
 use crate::core::skill_source::*;
 use crate::storage::{object_at, update_value};
-use crate::types::IssueSeverity;
+use crate::types::{IssueSeverity, ResourceSource};
 use std::fs;
 use std::path::Path;
 
@@ -34,12 +34,8 @@ fn descriptions(
 ) -> anyhow::Result<()> {
     if display_name.is_some() || description.is_some() {
         update_skill_metadata(id, |meta| {
-            if let Some(name) = display_name {
-                meta["displayName"] = json!(name);
-            }
-            if let Some(description) = description {
-                meta["description"] = json!(description);
-            }
+            meta.display_name = display_name.or(meta.display_name.take());
+            meta.description = description.or(meta.description.take());
             Ok(())
         })?;
     }
@@ -75,7 +71,7 @@ pub fn run(ctx: &ContextOptions, args: SkillArgs) -> anyhow::Result<()> {
                 get_skill_workspace_status(ctx.root()?, &ctx.targets)?
                     .skills
                     .into_iter()
-                    .filter(|s| all || s.enabled || s.source != "catalog")
+                    .filter(|s| all || s.enabled || s.source != ResourceSource::Catalog)
                     .map(serde_json::to_value)
                     .collect::<Result<Vec<_>, _>>()?
             };
@@ -238,11 +234,11 @@ pub fn run(ctx: &ContextOptions, args: SkillArgs) -> anyhow::Result<()> {
                     "skill.update",
                     &ids,
                     |id| {
-                        let meta = skill_metadata(id)?;
-                        if meta["forked"] == true && !force {
+                        let meta = skill_metadata_entry(id)?;
+                        if meta.forked == Some(true) && !force {
                             return Ok(json!({"id":id,"state":"forked","updated":false}));
                         }
-                        let Some(source) = meta["sourceUrl"].as_str() else {
+                        let Some(source) = meta.source_url.as_deref() else {
                             return Ok(json!({"id":id,"state":"no-source","updated":false}));
                         };
                         if source.starts_with("https://") {
@@ -282,8 +278,8 @@ pub fn run(ctx: &ContextOptions, args: SkillArgs) -> anyhow::Result<()> {
             }
             let id = skill_link(&path, id.as_deref(), None, ctx.home)?;
             update_skill_metadata(&id, |meta| {
-                meta["sourceUrl"] = json!(format_home_path(&path.canonicalize()?));
-                meta["sourceKind"] = json!("local");
+                meta.source_url = Some(format_home_path(&path.canonicalize()?));
+                meta.source_kind = Some("local".into());
                 Ok(())
             })?;
             if distribute {
@@ -378,29 +374,26 @@ pub fn run(ctx: &ContextOptions, args: SkillArgs) -> anyhow::Result<()> {
                 return ctx.output(skill_metadata(&args.id)?);
             }
             update_skill_metadata(&args.id, |meta| {
-                for (key, on, off) in [
-                    ("pinned", args.pin, args.unpin),
-                    ("deprecated", args.deprecated, args.no_deprecated),
-                    ("forked", args.forked, args.no_forked),
+                for (field, on, off) in [
+                    (&mut meta.pinned, args.pin, args.unpin),
+                    (&mut meta.deprecated, args.deprecated, args.no_deprecated),
+                    (&mut meta.forked, args.forked, args.no_forked),
                 ] {
                     if on || off {
-                        meta[key] = json!(on);
+                        *field = Some(on);
                     }
                 }
                 if let Some(tags) = args.tags {
-                    meta["tags"] = json!(tags
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>());
+                    let tags = tags.split(',').map(str::trim).filter(|s| !s.is_empty());
+                    meta.tags = Some(tags.map(str::to_owned).collect());
                 }
-                for (key, val) in [
-                    ("category", args.category),
-                    ("sourceUrl", args.source),
-                    ("sourceRef", args.source_ref),
+                for (field, value) in [
+                    (&mut meta.category, args.category),
+                    (&mut meta.source_url, args.source),
+                    (&mut meta.source_ref, args.source_ref),
                 ] {
-                    if let Some(val) = val {
-                        meta[key] = json!(val);
+                    if value.is_some() {
+                        *field = value;
                     }
                 }
                 Ok(())
@@ -571,9 +564,9 @@ fn preview(ctx: &ContextOptions, command: &SkillSubcommands) -> anyhow::Result<(
             if let Some(id)=id {expect_catalog_skill(id)?;}
             for entry in list_skills()? {
                 if id.as_ref().is_some_and(|id|*id!=entry.id) {continue;}
-                let meta = skill_metadata(&entry.id)?;
-                if meta["forked"]==true && !force {results.push(json!({"id":entry.id,"state":"forked","skipped":true}));continue;}
-                let Some(source)=meta["sourceUrl"].as_str() else {results.push(json!({"id":entry.id,"state":"no-source","skipped":true}));continue;};
+                let meta = skill_metadata_entry(&entry.id)?;
+                if meta.forked==Some(true) && !force {results.push(json!({"id":entry.id,"state":"forked","skipped":true}));continue;}
+                let Some(source)=meta.source_url.as_deref() else {results.push(json!({"id":entry.id,"state":"no-source","skipped":true}));continue;};
                 if source.starts_with("https://") {
                     let downloaded=download_skill(source,Some(&entry.id))?;
                     results.push(preview_source(ctx,&entry.id,downloaded.directory.path(),&PlacementArgs{copy:true,link:false},true,true)?);

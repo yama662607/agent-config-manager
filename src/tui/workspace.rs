@@ -178,7 +178,10 @@ impl App {
                         let marks: BTreeSet<_> = self
                             .skills
                             .iter()
-                            .filter(|s| s.source == "catalog" && names.contains(&s.name))
+                            .filter(|s| {
+                                s.source == crate::types::ResourceSource::Catalog
+                                    && names.contains(&s.name)
+                            })
                             .map(|s| s.name.clone())
                             .collect();
                         let missing = names.len() - marks.len();

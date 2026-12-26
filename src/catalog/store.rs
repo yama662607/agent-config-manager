@@ -14,16 +14,37 @@ pub struct SkillFrontmatter {
     pub license: Option<String>,
 }
 
-pub fn parse_skill_frontmatter(content: &str) -> SkillFrontmatter {
+/// The YAML block that opens a SKILL.md file.
+pub struct FrontmatterBlock {
+    pub yaml: String,
+    /// Both `---` delimiters are present without surrounding spaces, as providers require.
+    pub well_formed: bool,
+}
+
+/// Catalog reads accept loosely delimited blocks; validation also requires `well_formed`.
+pub fn split_frontmatter(content: &str) -> Option<FrontmatterBlock> {
     let mut lines = content.lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return SkillFrontmatter::default();
+    let open = lines.next().filter(|line| line.trim() == "---")?;
+    let mut yaml = Vec::new();
+    let mut close = None;
+    for line in lines {
+        if line.trim() == "---" {
+            close = Some(line);
+            break;
+        }
+        yaml.push(line);
     }
-    let yaml = lines
-        .take_while(|line| line.trim() != "---")
-        .collect::<Vec<_>>()
-        .join("\n");
-    let val = serde_yaml::from_str::<serde_yaml::Value>(&yaml).unwrap_or_default();
+    Some(FrontmatterBlock {
+        well_formed: open == "---" && close == Some("---") && !yaml.is_empty(),
+        yaml: yaml.join("\n"),
+    })
+}
+
+pub fn parse_skill_frontmatter(content: &str) -> SkillFrontmatter {
+    let Some(block) = split_frontmatter(content) else {
+        return SkillFrontmatter::default();
+    };
+    let val = serde_yaml::from_str::<serde_yaml::Value>(&block.yaml).unwrap_or_default();
     SkillFrontmatter {
         name: val
             .get("name")
@@ -277,5 +298,36 @@ pub fn remove_skill(id: &str) -> anyhow::Result<bool> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontmatter_reads_are_lenient_but_report_malformed_delimiters() {
+        for (content, yaml, well_formed) in [
+            ("---\nname: a\n---\nbody", "name: a", true),
+            ("---\r\nname: a\r\n---\r\nbody", "name: a", true),
+            ("---\nname: a\n---", "name: a", true),
+            ("--- \nname: a\n---\n", "name: a", false),
+            ("---\nname: a\n --- \n", "name: a", false),
+            ("---\nname: a\n", "name: a", false),
+            ("---\n---\n", "", false),
+        ] {
+            let block = split_frontmatter(content).unwrap();
+            assert_eq!(
+                (block.yaml.as_str(), block.well_formed),
+                (yaml, well_formed),
+                "{content:?}"
+            );
+            assert_eq!(
+                parse_skill_frontmatter(content).name,
+                if yaml.is_empty() { "" } else { "a" }
+            );
+        }
+        assert!(split_frontmatter("# Guide\n---\n").is_none());
+        assert!(split_frontmatter("").is_none());
     }
 }

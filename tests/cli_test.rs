@@ -867,3 +867,25 @@ fn doctor_reports_comparisons_it_could_not_complete() {
     f.file("catalog/plugins/broken/plugin.json", "{ not json");
     assert!(doctor().contains("Could not compare MCP definitions with the catalog"));
 }
+
+#[test]
+fn imported_skill_names_follow_the_rule_used_by_every_other_skill_command() {
+    let f = Fixture::new();
+    let source = f.skill("valid");
+    for name in ["has space", "-leading", "trailing.", "日本語"] {
+        let error = f.fail(&[
+            "-g",
+            "skill",
+            "import",
+            source.to_str().unwrap(),
+            &format!("--as={name}"),
+        ]);
+        assert!(error.contains("Skill name"), "{name}: {error}");
+    }
+    assert!(!f.catalog.join("skills").exists());
+    // Entries created by earlier versions stay readable and removable.
+    f.file("catalog/skills/has space/SKILL.md", "---\nname: old\n---\n");
+    assert_eq!(f.json(&["-g", "skill", "list"])[0]["id"], "has space");
+    f.ok(&["-g", "skill", "remove", "has space"]);
+    assert!(!f.catalog.join("skills/has space").exists());
+}

@@ -256,18 +256,47 @@ fn register_source(id: &str, source: &Path, info: &ParsedPluginInfo) -> anyhow::
     })
 }
 
+struct CatalogSource {
+    source: PathBuf,
+    info: ParsedPluginInfo,
+    id: String,
+    destination: PathBuf,
+}
+
+impl CatalogSource {
+    fn resolve(source: &Path, id: Option<&str>) -> anyhow::Result<Self> {
+        let source = source.canonicalize()?;
+        let info = parse_plugin_dir(&source)?;
+        let id = id.unwrap_or(&info.name).to_owned();
+        validate_plugin_id(&id)?;
+        let destination = get_catalog_plugin_dir(&id);
+        Ok(Self {
+            source,
+            info,
+            id,
+            destination,
+        })
+    }
+
+    fn is_registered(&self) -> bool {
+        self.destination.canonicalize().ok().as_ref() == Some(&self.source)
+    }
+}
+
 pub fn plugin_add_to_catalog<P: AsRef<Path>>(
     source: P,
     id: Option<&str>,
 ) -> anyhow::Result<String> {
-    let source = source.as_ref().canonicalize()?;
-    let info = parse_plugin_dir(&source)?;
-    let id = id.unwrap_or(&info.name).to_owned();
-    validate_plugin_id(&id)?;
-    let destination = get_catalog_plugin_dir(&id);
-    if destination.canonicalize().ok().as_ref() == Some(&source) {
-        return Ok(id);
+    let entry = CatalogSource::resolve(source.as_ref(), id)?;
+    if entry.is_registered() {
+        return Ok(entry.id);
     }
+    let CatalogSource {
+        source,
+        info,
+        id,
+        destination,
+    } = entry;
     if source.starts_with(&destination) {
         bail!("Cannot link a plugin into itself");
     }
@@ -280,14 +309,16 @@ pub fn plugin_add_to_catalog<P: AsRef<Path>>(
 }
 
 pub fn plugin_import(source: &Path, id: Option<&str>, force: bool) -> anyhow::Result<String> {
-    let source = source.canonicalize()?;
-    let info = parse_plugin_dir(&source)?;
-    let id = id.unwrap_or(&info.name).to_owned();
-    validate_plugin_id(&id)?;
-    let destination = get_catalog_plugin_dir(&id);
-    if destination.canonicalize().ok().as_ref() == Some(&source) {
-        return Ok(id);
+    let entry = CatalogSource::resolve(source, id)?;
+    if entry.is_registered() {
+        return Ok(entry.id);
     }
+    let CatalogSource {
+        source,
+        info,
+        id,
+        destination,
+    } = entry;
     if source.starts_with(&destination) {
         bail!("Cannot import a plugin into itself");
     }
@@ -538,9 +569,6 @@ fn plugin_install_unlocked(
     targets: &[TargetName],
 ) -> anyhow::Result<PluginStatus> {
     validate_scope(root, targets)?;
-    for &target in targets {
-        super::plugin_verification::validate_provider_paths(target, "plugin")?;
-    }
     let marketplace = build_marketplace(&[id.to_owned()])?;
     let digest = digest_plugin(&get_catalog_plugin_dir(id))?;
     let mut report = super::operations::OperationReport::new("plugin.install", id);
@@ -725,9 +753,7 @@ pub fn plugin_remove(root: &Path, id: &str, targets: &[TargetName]) -> anyhow::R
     Ok(())
 }
 
-pub fn plugin_unlink_from_catalog(id: &str) -> anyhow::Result<()> {
-    let _lock = native_operation_lock(id)?;
-    let metadata = plugin_metadata(id)?;
+fn ensure_not_installed(id: &str, metadata: &Value, action: &str) -> anyhow::Result<()> {
     if metadata
         .get("nativeInstallations")
         .and_then(Value::as_object)
@@ -737,8 +763,15 @@ pub fn plugin_unlink_from_catalog(id: &str) -> anyhow::Result<()> {
             .and_then(Value::as_array)
             .is_some_and(|v| !v.is_empty())
     {
-        bail!("Uninstall {id} from its providers before unlinking it");
+        bail!("Uninstall {id} from its providers before {action}");
     }
+    Ok(())
+}
+
+pub fn plugin_unlink_from_catalog(id: &str) -> anyhow::Result<()> {
+    let _lock = native_operation_lock(id)?;
+    let metadata = plugin_metadata(id)?;
+    ensure_not_installed(id, &metadata, "unlinking it")?;
     let dir = get_catalog_plugin_dir(id);
     if !fs::symlink_metadata(&dir)?.file_type().is_symlink() {
         bail!("Catalog plugin {id} is a real directory; unlink only removes links");
@@ -1129,17 +1162,7 @@ pub fn plugin_repair(apply: bool) -> anyhow::Result<Value> {
 pub fn plugin_remove_from_catalog(id: &str) -> anyhow::Result<()> {
     let _lock = native_operation_lock(id)?;
     let metadata = plugin_metadata(id)?;
-    if metadata
-        .get("nativeInstallations")
-        .and_then(Value::as_object)
-        .is_some_and(|v| !v.is_empty())
-        || metadata
-            .get("installedFor")
-            .and_then(Value::as_array)
-            .is_some_and(|v| !v.is_empty())
-    {
-        bail!("Uninstall {id} from its providers before removing it from the catalog");
-    }
+    ensure_not_installed(id, &metadata, "removing it from the catalog")?;
     let directory = get_catalog_plugin_dir(id);
     if fs::symlink_metadata(&directory).is_err() {
         bail!("Catalog plugin {id} not found");

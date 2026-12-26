@@ -844,3 +844,17 @@ fn search_matches_values_and_environment_names_but_not_schema_keys() {
     assert_eq!(skills("codex"), 1);
     assert_eq!(skills("placement"), 0);
 }
+
+#[test]
+fn doctor_reports_comparisons_it_could_not_complete() {
+    let f = Fixture::new();
+    let healthy = f.json(&["--home", "-t", "codex", "doctor"]);
+    assert_eq!(healthy["has_errors"], false);
+
+    f.file("catalog/plugins/broken/plugin.json", "{ not json");
+    let output = f.run(&["--home", "-t", "codex", "doctor", "--json"]);
+    assert!(!output.status.success());
+    let text = [output.stdout, output.stderr].concat();
+    let text = String::from_utf8_lossy(&text);
+    assert!(text.contains("Could not compare"), "{text}");
+}

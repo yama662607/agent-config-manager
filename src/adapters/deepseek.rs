@@ -159,6 +159,38 @@ pub fn raw_servers(path: &Path) -> anyhow::Result<Map<String, Value>> {
     Ok(servers)
 }
 
+/// Replace the fields ACM manages and keep every other field of the entry and its config.
+fn merge_entry(previous: &serde_yaml::Value, managed: &serde_yaml::Mapping) -> serde_yaml::Value {
+    fn merge(
+        previous: Option<&serde_yaml::Value>,
+        managed: &serde_yaml::Mapping,
+        fields: &[&str],
+    ) -> serde_yaml::Mapping {
+        let mut merged = previous
+            .and_then(serde_yaml::Value::as_mapping)
+            .cloned()
+            .unwrap_or_default();
+        merged.retain(|key, _| {
+            managed.contains_key(key) || !key.as_str().is_some_and(|key| fields.contains(&key))
+        });
+        merged.extend(managed.clone());
+        merged
+    }
+    let mut entry = merge(Some(previous), managed, &["disabled"]);
+    if let Some(config) = managed
+        .get("config")
+        .and_then(serde_yaml::Value::as_mapping)
+    {
+        let config = merge(
+            previous.get("config"),
+            config,
+            &["url", "headers", "command", "args", "env", "cwd"],
+        );
+        entry.insert("config".into(), config.into());
+    }
+    entry.into()
+}
+
 pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> {
     let mut patches = read_patch_list(path)?;
     let expected_id = format!("mcp-{key}");
@@ -199,13 +231,13 @@ pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> 
         }
     }
 
-    let mut new_entry = serde_yaml::Mapping::new();
-    new_entry.insert("id".into(), expected_id.clone().into());
-    new_entry.insert("name".into(), "@deepseek-ai/dsh-mcp-client".into());
+    let mut managed = serde_yaml::Mapping::new();
+    managed.insert("id".into(), expected_id.clone().into());
+    managed.insert("name".into(), "@deepseek-ai/dsh-mcp-client".into());
     if !enabled {
-        new_entry.insert("disabled".into(), true.into());
+        managed.insert("disabled".into(), true.into());
     }
-    new_entry.insert("config".into(), config_map.into());
+    managed.insert("config".into(), config_map.into());
 
     let mut updated = false;
     for patch in &mut patches {
@@ -215,13 +247,13 @@ pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> 
         {
             for item in seq {
                 if is_matching_entry(item, &expected_id, key) {
-                    *item = serde_yaml::Value::Mapping(new_entry.clone());
+                    *item = merge_entry(item, &managed);
                     updated = true;
                     break;
                 }
             }
         } else if is_matching_entry(patch, &expected_id, key) {
-            *patch = serde_yaml::Value::Mapping(new_entry.clone());
+            *patch = merge_entry(patch, &managed);
             updated = true;
         }
         if updated {
@@ -237,7 +269,7 @@ pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> 
                     .get_mut("insert")
                     .and_then(serde_yaml::Value::as_sequence_mut)
                 {
-                    seq.push(serde_yaml::Value::Mapping(new_entry.clone()));
+                    seq.push(serde_yaml::Value::Mapping(managed.clone()));
                     inserted = true;
                     break;
                 }
@@ -247,7 +279,7 @@ pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> 
             let mut insert_patch = serde_yaml::Mapping::new();
             insert_patch.insert(
                 "insert".into(),
-                serde_yaml::Value::Sequence(vec![serde_yaml::Value::Mapping(new_entry)]),
+                serde_yaml::Value::Sequence(vec![serde_yaml::Value::Mapping(managed)]),
             );
             patches.push(serde_yaml::Value::Mapping(insert_patch));
         }

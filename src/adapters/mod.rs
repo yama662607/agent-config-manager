@@ -531,11 +531,11 @@ pub fn set_mcp_enabled<P: AsRef<Path>>(
 ) -> anyhow::Result<()> {
     let path = config_path.as_ref();
     validate_mcp_mutation_target(target, path)?;
+    let _operation = FileLock::acquire(&operation_lock(path))?;
     if target == TargetName::DeepSeek {
         return deepseek::set_server_enabled(path, name, enabled);
     }
     if target.spec().mcp_supports_inline_enabled {
-        let _operation = FileLock::acquire(&operation_lock(path))?;
         return update_value(path, |value| {
             let servers = object_at(value, server_block(target))?;
             let key = resolve_key(servers, name);
@@ -547,7 +547,6 @@ pub fn set_mcp_enabled<P: AsRef<Path>>(
         });
     }
     let saved_path = disabled_path(path);
-    let _operation = FileLock::acquire(&operation_lock(path))?;
     let configured = raw_servers(target, path)?;
     let mut saved = read_value(&saved_path)?;
     let mut key = resolve_key(&configured, name);
@@ -657,5 +656,28 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn deepseek_toggle_waits_for_the_lock_and_keeps_concurrent_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cordis.patch.yml");
+        let entry = |name: &str| {
+            format!("- id: mcp-{name}\n  name: '@deepseek-ai/dsh-mcp-client'\n  config: {{serverName: {name}, transport: stdio, command: echo}}\n")
+        };
+        std::fs::write(&path, entry("first")).unwrap();
+        let lock = FileLock::acquire(&operation_lock(&path)).unwrap();
+        let toggle = std::thread::spawn({
+            let path = path.clone();
+            move || set_mcp_enabled(TargetName::DeepSeek, &path, "first", false)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::fs::write(&path, entry("first") + &entry("second")).unwrap();
+        drop(lock);
+        toggle.join().unwrap().unwrap();
+
+        let servers = get_mcp_servers(TargetName::DeepSeek, &path).unwrap();
+        assert!(!servers["first"].enabled);
+        assert!(servers["second"].enabled);
     }
 }

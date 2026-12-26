@@ -387,6 +387,25 @@ pub fn preview_skill_placement(
     placement: SkillPlacementMode,
     force: bool,
 ) -> anyhow::Result<Value> {
+    let plan = plan_placement(root, target, skill, source, placement, force)?;
+    Ok(serde_json::to_value(
+        crate::core::skill::plan::TargetPlan {
+            skill: skill.into(),
+            target,
+            mode: None,
+            change: crate::core::skill::plan::Change::Directory(plan),
+        },
+    )?)
+}
+
+pub(crate) fn plan_placement(
+    root: &Path,
+    target: TargetName,
+    skill: &str,
+    source: &Path,
+    placement: SkillPlacementMode,
+    force: bool,
+) -> anyhow::Result<crate::core::skill::plan::DirectoryPlan> {
     let scope = Scope::new(root, target, skill)?;
     check_destination(&scope, false)?;
     check_source(&scope, source)?;
@@ -398,14 +417,30 @@ pub fn preview_skill_placement(
     check_placement_type(current.as_ref(), true)?;
     let previous = baseline(&scope)?;
     let conflict = conflict(current.as_ref(), previous.as_ref(), &desired);
-    Ok(
-        json!({"skill": skill, "target": target, "path": scope.destination,
-        "action": if placement == SkillPlacementMode::Link { "link" } else if current.as_ref() == Some(&desired) { "unchanged" } else { "copy" },
-        "changes": changes(current.as_ref(), Some(&desired)), "conflict": conflict,
-        "blocked": conflict.is_some() && !force, "forced": force && conflict.is_some(),
-        "backupRequired": current.as_ref().is_some_and(|v| v.get("").is_some_and(|e| e.kind == "directory")) && (placement == SkillPlacementMode::Link || current.as_ref() != Some(&desired)),
-        "baselineKnown": previous.is_some(), "baselineWillBeRecorded": placement == SkillPlacementMode::Copy && previous.as_ref() != Some(&desired)}),
-    )
+    use crate::core::skill::plan::{Action, DirectoryPlan};
+    Ok(DirectoryPlan {
+        path: scope.destination,
+        action: if placement == SkillPlacementMode::Link {
+            Action::Link
+        } else if current.as_ref() == Some(&desired) {
+            Action::Unchanged
+        } else {
+            Action::Copy
+        },
+        changes: changes(current.as_ref(), Some(&desired)),
+        conflict,
+        blocked: conflict.is_some() && !force,
+        forced: force && conflict.is_some(),
+        backup_required: current
+            .as_ref()
+            .is_some_and(|v| v.get("").is_some_and(|e| e.kind == "directory"))
+            && (placement == SkillPlacementMode::Link || current.as_ref() != Some(&desired)),
+        baseline_known: previous.is_some(),
+        baseline_will_be_recorded: placement == SkillPlacementMode::Copy
+            && previous.as_ref() != Some(&desired),
+        link_target: None,
+        registration: None,
+    })
 }
 
 /// Removal participates in the same lock as deployment and restoration.

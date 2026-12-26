@@ -1,3 +1,4 @@
+pub(crate) mod plan;
 use crate::adapters::grok::{register_skill_path, set_skill_disabled};
 use crate::catalog::store::list_skills;
 use crate::core::placement::{
@@ -14,6 +15,7 @@ use crate::types::{
     ResourceSource, SkillPlacementState, SkillStatus, SkillWorkspaceStatus, TargetName,
 };
 use anyhow::Context;
+use plan::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -184,6 +186,22 @@ pub fn preview_skill_add<P: AsRef<Path>>(
     placement: Option<SkillPlacementMode>,
     force: bool,
 ) -> anyhow::Result<serde_json::Value> {
+    Ok(serde_json::to_value(plan_skill_add(
+        project_root,
+        skill_id,
+        targets,
+        placement,
+        force,
+    )?)?)
+}
+
+pub(crate) fn plan_skill_add<P: AsRef<Path>>(
+    project_root: P,
+    skill_id: &str,
+    targets: &[TargetName],
+    placement: Option<SkillPlacementMode>,
+    force: bool,
+) -> anyhow::Result<SkillPlan> {
     validate_skill_name(skill_id)?;
     let root = project_root.as_ref();
     let source = get_catalog_skill_dir(skill_id);
@@ -191,25 +209,38 @@ pub fn preview_skill_add<P: AsRef<Path>>(
         anyhow::bail!(ErrorCode::NotFound.says(format!("Skill {skill_id} not found in catalog")));
     }
     let mode = placement.unwrap_or_else(|| default_placement_mode(root));
-    let mut plans = Vec::new();
-    for &target in targets {
-        if target.spec().uses_config_skill_registry {
-            let config = get_agent_mcp_config_path(root, target);
-            let registered = crate::adapters::grok::is_skill_path_registered(
-                &config,
-                &get_catalog_skills_dir().display().to_string(),
-            )?;
-            let disabled = crate::adapters::grok::is_skill_disabled(&config, skill_id)?;
-            plans.push(serde_json::json!({"skill": skill_id, "target": target, "path": config, "action": if registered && !disabled { "unchanged" } else { "register" }, "blocked": false}));
-        } else {
-            plans.push(crate::core::skill_history::preview_skill_placement(
-                root, target, skill_id, &source, mode, force,
-            )?);
-        }
-    }
-    Ok(
-        serde_json::json!({"resource": "skill", "operation": "add", "dryRun": true, "blocked": plans.iter().any(|p| p["blocked"] == true), "targets": plans}),
-    )
+    let plans = targets
+        .iter()
+        .map(|&target| plan_target(root, skill_id, target, mode, force))
+        .collect::<anyhow::Result<_>>()?;
+    Ok(SkillPlan::new("add", plans))
+}
+
+fn plan_target(
+    root: &Path,
+    skill: &str,
+    target: TargetName,
+    mode: SkillPlacementMode,
+    force: bool,
+) -> anyhow::Result<TargetPlan> {
+    let change = if target.spec().uses_config_skill_registry {
+        Change::Register(Registration::preview(root, target, skill, None)?)
+    } else {
+        Change::Directory(crate::core::skill_history::plan_placement(
+            root,
+            target,
+            skill,
+            &get_catalog_skill_dir(skill),
+            mode,
+            force,
+        )?)
+    };
+    Ok(TargetPlan {
+        target,
+        skill: skill.into(),
+        change,
+        mode: None,
+    })
 }
 
 pub fn skill_add_with_options<P: AsRef<Path>>(
@@ -219,7 +250,7 @@ pub fn skill_add_with_options<P: AsRef<Path>>(
     placement: Option<SkillPlacementMode>,
     force: bool,
 ) -> anyhow::Result<()> {
-    let preview = preview_skill_add(&project_root, skill_id, targets, placement, force)?;
+    let preview = plan_skill_add(&project_root, skill_id, targets, placement, force)?;
     reject_skill_conflicts(&preview)?;
     validate_skill_name(skill_id)?;
 
@@ -287,19 +318,22 @@ pub fn skill_update<P: AsRef<Path>>(
     skill_update_with_placement(project_root, skill_name_filter, targets, force, None)
 }
 
-fn reject_skill_conflicts(preview: &serde_json::Value) -> anyhow::Result<()> {
-    let conflicts: Vec<_> = preview["targets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|plan| plan["blocked"] == true)
-        .map(|plan| {
-            format!(
-                "{}/{}: {}",
-                plan["target"].as_str().unwrap_or("?"),
-                plan["skill"].as_str().unwrap_or("?"),
-                plan["conflict"].as_str().unwrap_or("conflict")
-            )
+fn reject_skill_conflicts(preview: &SkillPlan) -> anyhow::Result<()> {
+    let conflicts: Vec<_> = preview
+        .targets
+        .iter()
+        .filter_map(|plan| {
+            let Change::Directory(d) = &plan.change else {
+                return None;
+            };
+            d.blocked.then(|| {
+                format!(
+                    "{}/{}: {}",
+                    plan.target,
+                    plan.skill,
+                    d.conflict.unwrap_or("conflict")
+                )
+            })
         })
         .collect();
     if !conflicts.is_empty() {
@@ -317,6 +351,22 @@ pub fn preview_skill_update<P: AsRef<Path>>(
     force: bool,
     placement: Option<SkillPlacementMode>,
 ) -> anyhow::Result<serde_json::Value> {
+    Ok(serde_json::to_value(plan_skill_update(
+        project_root,
+        skill_name_filter,
+        targets,
+        force,
+        placement,
+    )?)?)
+}
+
+pub(crate) fn plan_skill_update<P: AsRef<Path>>(
+    project_root: P,
+    skill_name_filter: Option<&str>,
+    targets: &[TargetName],
+    force: bool,
+    placement: Option<SkillPlacementMode>,
+) -> anyhow::Result<SkillPlan> {
     let root = project_root.as_ref();
     if let Some(id) = skill_name_filter {
         validate_skill_name(id)?;
@@ -358,7 +408,16 @@ pub fn preview_skill_update<P: AsRef<Path>>(
                 None
             };
             if let Some(reason) = skip {
-                plans.push(serde_json::json!({"skill": skill.name, "target": target, "action": "skip", "reason": reason, "blocked": false}));
+                plans.push(TargetPlan {
+                    skill: skill.name.clone(),
+                    target,
+                    mode: None,
+                    change: Change::Skip {
+                        action: Action::Skip,
+                        reason,
+                        blocked: false,
+                    },
+                });
                 continue;
             }
             let mode = placement.unwrap_or_else(|| {
@@ -371,19 +430,13 @@ pub fn preview_skill_update<P: AsRef<Path>>(
                     default_placement_mode(root)
                 }
             });
-            let preview = preview_skill_add(root, &skill.name, &[target], Some(mode), force)?;
-            let mut plan = preview["targets"][0].clone();
-            plan["mode"] = serde_json::json!(if mode == SkillPlacementMode::Copy {
-                "copy"
-            } else {
-                "link"
-            });
+            validate_skill_name(&skill.name)?;
+            let mut plan = plan_target(root, &skill.name, target, mode, force)?;
+            plan.mode = Some(mode);
             plans.push(plan);
         }
     }
-    Ok(
-        serde_json::json!({"resource": "skill", "operation": "update", "dryRun": true, "blocked": plans.iter().any(|p| p["blocked"] == true), "targets": plans}),
-    )
+    Ok(SkillPlan::new("update", plans))
 }
 
 pub fn skill_update_with_placement<P: AsRef<Path>>(
@@ -394,26 +447,16 @@ pub fn skill_update_with_placement<P: AsRef<Path>>(
     placement: Option<SkillPlacementMode>,
 ) -> anyhow::Result<SkillUpdateResult> {
     let root = project_root.as_ref();
-    let preview = preview_skill_update(root, skill_name_filter, targets, force, placement)?;
+    let preview = plan_skill_update(root, skill_name_filter, targets, force, placement)?;
     reject_skill_conflicts(&preview)?;
     let mut result = SkillUpdateResult::default();
-    for plan in preview["targets"]
-        .as_array()
-        .context("Invalid skill update plan")?
-    {
-        let name = plan["skill"]
-            .as_str()
-            .context("Missing skill in update plan")?;
-        let target: TargetName = serde_json::from_value(plan["target"].clone())?;
-        let action = plan["action"].as_str().unwrap_or("skip");
-        let updated = action != "skip" && action != "unchanged";
-        if action != "skip" {
-            let mode = if plan["mode"] == "copy" {
-                SkillPlacementMode::Copy
-            } else {
-                SkillPlacementMode::Link
-            };
-            if let Err(error) = skill_add_with_options(root, name, &[target], Some(mode), force) {
+    for plan in preview.targets {
+        let name = &plan.skill;
+        let target = plan.target;
+        let action = plan.action();
+        let updated = !matches!(action, Action::Skip | Action::Unchanged);
+        if action != Action::Skip {
+            if let Err(error) = skill_add_with_options(root, name, &[target], plan.mode, force) {
                 anyhow::bail!(
                     "Skill update failed for {target}/{name}: {error:#}. Completed updates: {}",
                     result
@@ -435,14 +478,12 @@ pub fn skill_update_with_placement<P: AsRef<Path>>(
             skill_name: name.into(),
             target,
             updated,
-            reason: plan["reason"]
-                .as_str()
-                .unwrap_or(if updated {
-                    "Updated; previous copy retained in local backups"
-                } else {
-                    "Already current"
-                })
-                .into(),
+            reason: match plan.change {
+                Change::Skip { reason, .. } => reason,
+                _ if updated => "Updated; previous copy retained in local backups",
+                _ => "Already current",
+            }
+            .into(),
         });
     }
     Ok(result)

@@ -1,5 +1,5 @@
 //! Explicit, bounded observation of native plugin state. Observations never activate plugins.
-use super::operations::OperationFailure;
+use super::operations::Envelope;
 use super::plugin::{
     catalog_plugin_ids, installation_key, load_plugin_metadata, native_operation_lock,
     parse_plugin_dir, update_metadata, validate_plugin_id, MARKETPLACE,
@@ -573,13 +573,10 @@ pub fn verify_plugins(
         }
         reports.push(json!({"id":id,"targets":observations}));
     }
-    let ok = retry.is_empty();
-    let mut report = json!({"ok":ok,"operation":"plugin.verify","plugins":reports,"providers":providers,"retryTargets":retry,"reconcile":reconcile});
-    if !ok {
-        report["error"] = json!({"code":"verification_unknown","message":"Some native plugin identities or provider states could not be verified; unknown records were retained"});
-        return Err(OperationFailure { report }.into());
-    }
-    Ok(report)
+    Envelope::verification(
+        json!({"plugins":reports,"providers":providers,"reconcile":reconcile}),
+        retry.into_iter().map(str::to_owned).collect(),
+    )
 }
 
 /// Capability preservation is not proof that an arbitrary component executes on every provider.

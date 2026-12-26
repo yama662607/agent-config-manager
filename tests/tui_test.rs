@@ -102,7 +102,7 @@ fn confirm_destinations(app: &mut App, project: &std::path::Path) {
 
     // Toggle Claude only
     app.handle_key(make_key(KeyCode::Char('c')));
-    assert!(app.overlay.is_none());
+    assert!(app.overlay().is_none());
     app.handle_key(make_key(KeyCode::Right));
 
     press(app, ' ');
@@ -122,7 +122,7 @@ fn confirm_destinations(app: &mut App, project: &std::path::Path) {
 
     // Toggle Codex only
     app.handle_key(make_key(KeyCode::Char('x')));
-    assert!(app.overlay.is_none());
+    assert!(app.overlay().is_none());
     app.handle_key(make_key(KeyCode::Right));
     press(app, 'j');
     press(app, ' ');
@@ -159,7 +159,7 @@ fn scroll_and_search(app: &mut App) {
     assert_eq!(app.preview_scroll, 0);
 
     app.handle_key(make_key(KeyCode::Char('/')));
-    assert!(app.search_mode);
+    assert!(app.search_mode());
 
     app.handle_key(make_key(KeyCode::Char('s')));
     app.handle_key(make_key(KeyCode::Char('k')));
@@ -174,7 +174,7 @@ fn scroll_and_search(app: &mut App) {
 
     // Exit search mode
     app.handle_key(make_key(KeyCode::Enter));
-    assert!(!app.search_mode);
+    assert!(!app.search_mode());
 }
 
 mod common;
@@ -269,7 +269,7 @@ fn tui_empty_search_update_and_unconfigured_target_never_mutate() {
     catalog_skill();
     let mut app = App::new(fixture.project.clone(), vec![TargetName::Codex]);
     app.handle_key(make_key(KeyCode::Char('c')));
-    assert!(!app.editing);
+    assert!(!app.editing());
     assert!(!fixture.project.join(".claude").exists());
     agent_config_manager::core::skill::skill_add(
         &fixture.project,
@@ -335,9 +335,9 @@ fn tui_editor_selects_configured_target_and_preserves_disabled_state() {
     app.active_tab = ActiveTab::Mcp;
     app.handle_key(make_key(KeyCode::Char('e')));
     assert!(app.pending_editor_file.is_none());
-    assert_eq!(app.pending_edit_targets.len(), 2);
+    assert_eq!(app.pending_edit_targets().len(), 2);
     app.handle_key(make_key(KeyCode::Char('x')));
-    assert!(app.pending_edit_targets.is_empty());
+    assert!(app.pending_edit_targets().is_empty());
     let editor = app.pending_editor_file.take().unwrap();
     assert_ne!(editor, codex);
     assert_eq!(json_file(&editor)["args"][0], "codex");
@@ -663,11 +663,11 @@ fn tui_disabled_claude_recipe_can_be_edited_without_activation() {
 }
 
 fn result_text(app: &mut App) -> String {
-    let was_open = app.overlay == Some(agent_config_manager::tui::app::Overlay::Result);
+    let was_open = app.overlay() == Some(agent_config_manager::tui::app::Overlay::Result);
     if !was_open {
         press(app, '!');
     }
-    assert!(app.overlay == Some(agent_config_manager::tui::app::Overlay::Result));
+    assert!(app.overlay() == Some(agent_config_manager::tui::app::Overlay::Result));
     let text = screen(app, 120, 40);
     assert!(text.contains("操作結果"));
     if !was_open {
@@ -767,10 +767,10 @@ fn review_is_modal_cancellable_and_can_apply_to_only_one_target() {
     assert!(screen(&mut app, 90, 20).contains("追加する   Codex"));
     assert!(!app.is_home_scope);
     ctrl(&mut app, 'g');
-    assert!(app.editing);
+    assert!(app.editing());
     ctrl(&mut app, 'b');
     press(&mut app, 'y');
-    assert!(!app.editing);
+    assert!(!app.editing());
     assert!(!dest.exists());
     enter(&mut app);
     ctrl(&mut app, 'n');
@@ -786,7 +786,7 @@ fn review_is_modal_cancellable_and_can_apply_to_only_one_target() {
     press(&mut app, '!');
     assert!(screen(&mut app, 80, 18).contains("操作結果"));
     ctrl(&mut app, 'g');
-    assert!(app.overlay.is_none());
+    assert!(app.overlay().is_none());
 }
 
 fn enter(app: &mut App) {
@@ -872,7 +872,7 @@ fn doctor_supports_paging_filtering_and_narrow_layouts() {
     screen(&mut app, 50, 14);
     assert!(app.preview_scroll > 0);
     ctrl(&mut app, 'b');
-    assert!(!app.expanded);
+    assert!(!app.expanded());
     press(&mut app, ' ');
     assert!(screen(&mut app, 80, 24).contains("隠れた項目"));
     press(&mut app, 'n');
@@ -946,7 +946,7 @@ fn batch_select_all_cancels_and_clears_on_scope_change() {
     press(&mut app, 'a');
     ctrl(&mut app, 'b');
     press(&mut app, 'y');
-    assert!(!app.editing && app.changes.is_empty());
+    assert!(!app.editing() && app.changes.is_empty());
     assert!(screen(&mut app, 80, 18).contains("3件選択中"));
     press(&mut app, 'H');
     assert!(!screen(&mut app, 80, 18).contains("一括配布"));
@@ -993,7 +993,7 @@ fn mark_two(app: &mut App) {
 
 fn confirm_batch(app: &mut App, action: char) {
     press(app, action);
-    assert!(app.editing);
+    assert!(app.editing());
     press(app, 'a');
     enter(app);
     press(app, 'y');
@@ -1375,4 +1375,74 @@ fn editor_failure_shows_warning_and_redacts_sensitive_details() {
     assert!(text.contains("失敗した処理があります"));
     assert!(text.contains("[REDACTED]"));
     assert!(!text.contains("fixture-hidden"));
+}
+
+#[test]
+fn help_and_cancel_restore_the_original_pane_and_selection() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    let _env = IsolatedEnvironment::new(&fixture);
+    catalog_skill();
+    add_skill(
+        "beta",
+        "---\nname: beta\ndescription: Another selected skill.\n---\nBeta body",
+    )
+    .unwrap();
+    let mut app = App::new(fixture.project.clone(), vec![TargetName::Codex]);
+    press(&mut app, 'j');
+    press(&mut app, 'i');
+    let before = screen(&mut app, 90, 20);
+    assert!(before.contains("Beta body"));
+    press(&mut app, '?');
+    assert!(screen(&mut app, 90, 20).contains("操作方法"));
+    enter(&mut app);
+    assert_eq!(screen(&mut app, 90, 20), before);
+    app.handle_key(make_key(KeyCode::Right));
+    press(&mut app, ' ');
+    let pending = screen(&mut app, 90, 20);
+    press(&mut app, '?');
+    press(&mut app, 'q');
+    assert_eq!(screen(&mut app, 90, 20), pending);
+    enter(&mut app);
+    ctrl(&mut app, 'g');
+    assert_eq!(screen(&mut app, 90, 20), pending);
+    ctrl(&mut app, 'g');
+    press(&mut app, 'y');
+    assert!(!fixture.project.join(".codex/skills/beta").exists());
+    press(&mut app, '2');
+    press(&mut app, '1');
+    assert_eq!(app.index(), 1);
+    press(&mut app, 'i');
+    assert!(screen(&mut app, 90, 20).contains("Beta body"));
+}
+
+#[test]
+fn confirming_an_update_from_details_keeps_the_skill_body_visible() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    let _env = IsolatedEnvironment::new(&f);
+    catalog_skill();
+    let mut app = App::new(f.project.clone(), vec![TargetName::Codex]);
+    press(&mut app, 'i');
+    assert!(screen(&mut app, 90, 20).contains("Original content"));
+    press(&mut app, 'u');
+    press(&mut app, 'y');
+    enter(&mut app);
+    assert!(screen(&mut app, 90, 20).contains("Original content"));
+}
+
+#[test]
+fn direct_tab_selection_highlights_the_first_configured_server() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    let _env = IsolatedEnvironment::new(&f);
+    write(
+        &f.project.join(".mcp.json"),
+        r#"{"mcpServers":{"demo":{"command":"echo"}}}"#,
+    );
+    let mut app = App::new(f.project.clone(), vec![TargetName::Claude]);
+    app.active_tab = ActiveTab::Mcp;
+    let text = screen(&mut app, 90, 20);
+    assert!(text.contains("demo"));
+    assert!(text.contains("› "));
 }

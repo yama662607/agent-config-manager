@@ -161,12 +161,7 @@ impl App {
         }
     }
     pub fn index(&self) -> usize {
-        match self.active_tab {
-            ActiveTab::Skills => self.selected_skill_index,
-            ActiveTab::Mcp => self.selected_mcp_index,
-            ActiveTab::Plugins => self.selected_plugin_index,
-            ActiveTab::Doctor => self.selected_check_index,
-        }
+        self.selection.index(self.active_tab)
     }
 }
 

@@ -1,3 +1,4 @@
+use super::mode::{Mode, Pane};
 use super::navigation::{Focus, Movement};
 use super::view::{Filter, Row};
 use super::Outcome;
@@ -69,20 +70,39 @@ impl Overlay {
         )
     }
 }
+
+pub(super) struct Selection([ListState; ActiveTab::ALL.len()]);
+
+impl Default for Selection {
+    fn default() -> Self {
+        Self(ActiveTab::ALL.map(|_| {
+            let mut state = ListState::default();
+            state.select(Some(0));
+            state
+        }))
+    }
+}
+
+impl Selection {
+    pub fn state(&mut self, tab: ActiveTab) -> &mut ListState {
+        &mut self.0[tab as usize]
+    }
+    pub fn index(&self, tab: ActiveTab) -> usize {
+        self.0[tab as usize].selected().unwrap_or_default()
+    }
+}
+
 pub struct App {
     pub(super) work: super::workspace::Workspace,
     pub filter: Filter,
-    pub overlay: Option<Overlay>,
+    pub(super) mode: Mode,
+    pub(super) selection: Selection,
     pub overlay_scroll: u16,
     pub target_index: usize,
-    pub expanded: bool,
-    pub editing: bool,
     pub changes: Vec<TargetName>,
-    pub selected_check_index: usize,
-    pub check_list_state: ListState,
     pub page_size: usize,
     pub cursor: usize,
-    saved: [(String, Filter); 4],
+    saved: [(String, Filter); ActiveTab::ALL.len()],
     before_search: (String, usize),
     pub initial_project_root: PathBuf,
     pub project_root: PathBuf,
@@ -94,24 +114,17 @@ pub struct App {
     // Skills state
     pub(super) marked: std::collections::BTreeSet<String>,
     pub skills: Vec<SkillStatus>,
-    pub selected_skill_index: usize,
-    pub skill_list_state: ListState,
 
     // MCP state
     pub mcps: Vec<McpStatus>,
-    pub selected_mcp_index: usize,
-    pub mcp_list_state: ListState,
 
     // Plugin state
     pub plugins: Vec<PluginStatus>,
-    pub selected_plugin_index: usize,
-    pub plugin_list_state: ListState,
 
     // Doctor state
     pub doctor_report: Option<DiagnosticReport>,
 
     // Search / Filter
-    pub search_mode: bool,
     pub search_query: String,
 
     // Preview scroll
@@ -122,31 +135,20 @@ pub struct App {
 
     // Flag to trigger external editor
     pub pending_editor_file: Option<PathBuf>,
-    pub pending_edit_targets: Vec<TargetName>,
     pending_mcp_editor: Option<McpEditor>,
 }
 
 impl App {
     pub fn new(project_root: PathBuf, targets: Vec<TargetName>) -> Self {
         let is_home = crate::paths::is_home_scope(&project_root);
-        let mut skill_list_state = ListState::default();
-        skill_list_state.select(Some(0));
-        let mut mcp_list_state = ListState::default();
-        mcp_list_state.select(Some(0));
-        let mut plugin_list_state = ListState::default();
-        plugin_list_state.select(Some(0));
-
         let mut app = Self {
             work: Default::default(),
             filter: Filter::All,
-            overlay: None,
+            mode: Mode::Browse(Pane::List),
+            selection: Default::default(),
             overlay_scroll: 0,
             target_index: 0,
-            expanded: false,
-            editing: false,
             changes: Vec::new(),
-            selected_check_index: 0,
-            check_list_state: ListState::default(),
             page_size: 10,
             cursor: 0,
             saved: Default::default(),
@@ -159,21 +161,13 @@ impl App {
             running: true,
             marked: Default::default(),
             skills: Vec::new(),
-            selected_skill_index: 0,
-            skill_list_state,
             mcps: Vec::new(),
-            selected_mcp_index: 0,
-            mcp_list_state,
             plugins: Vec::new(),
-            selected_plugin_index: 0,
-            plugin_list_state,
             doctor_report: None,
-            search_mode: false,
             search_query: String::new(),
             preview_scroll: 0,
             outcome: None,
             pending_editor_file: None,
-            pending_edit_targets: Vec::new(),
             pending_mcp_editor: None,
         };
         app.reload();
@@ -273,10 +267,7 @@ impl App {
                 self.project_root.display()
             )));
         }
-        self.selected_skill_index = 0;
-        self.selected_mcp_index = 0;
-        self.selected_plugin_index = 0;
-        self.selected_check_index = 0;
+        self.selection = Default::default();
         self.doctor_report = None;
         self.preview_scroll = 0;
         self.reload();
@@ -324,32 +315,23 @@ impl App {
     }
 
     pub(super) fn selected_mcp(&self) -> Option<&McpStatus> {
-        self.filtered_mcps().get(self.selected_mcp_index).copied()
+        self.filtered_mcps().get(self.index()).copied()
     }
 
     pub(super) fn selected_skill(&self) -> Option<&SkillStatus> {
-        self.filtered_skills()
-            .get(self.selected_skill_index)
-            .copied()
+        self.filtered_skills().get(self.index()).copied()
     }
 
     pub(super) fn selected_plugin(&self) -> Option<&PluginStatus> {
-        self.filtered_plugins()
-            .get(self.selected_plugin_index)
-            .copied()
+        self.filtered_plugins().get(self.index()).copied()
     }
 
     pub(super) fn select(&mut self, index: usize) {
         let count = self.rows().len();
         let index = index.min(count.saturating_sub(1));
-        let (selected, state) = match self.active_tab {
-            ActiveTab::Skills => (&mut self.selected_skill_index, &mut self.skill_list_state),
-            ActiveTab::Mcp => (&mut self.selected_mcp_index, &mut self.mcp_list_state),
-            ActiveTab::Plugins => (&mut self.selected_plugin_index, &mut self.plugin_list_state),
-            ActiveTab::Doctor => (&mut self.selected_check_index, &mut self.check_list_state),
-        };
-        *selected = index;
-        state.select((count > 0).then_some(index));
+        self.selection
+            .state(self.active_tab)
+            .select((count > 0).then_some(index));
         if self.active_tab == ActiveTab::Skills {
             self.load_skill_content();
         }
@@ -395,7 +377,7 @@ impl App {
         }
         self.active_tab = tab;
         (self.search_query, self.filter) = std::mem::take(&mut self.saved[tab as usize]);
-        self.expanded = false;
+        self.mode = Mode::Browse(Pane::List);
         if tab == ActiveTab::Doctor {
             self.reload();
         }
@@ -403,8 +385,7 @@ impl App {
     }
 
     fn start_search(&mut self) {
-        self.search_mode = true;
-        self.expanded = false;
+        self.mode = Mode::Search;
         self.before_search = (self.search_query.clone(), self.index());
         self.cursor = self.search_query.len();
     }
@@ -424,11 +405,11 @@ impl App {
         let mut changed = false;
         match key.code {
             Esc | Char('g') if ctrl || key.code == Esc => {
-                self.search_mode = false;
+                self.mode = Mode::Browse(Pane::List);
                 self.search_query = std::mem::take(&mut self.before_search.0);
                 self.select(self.before_search.1);
             }
-            Enter => self.search_mode = false,
+            Enter => self.mode = Mode::Browse(Pane::List),
             Home | Char('a') if ctrl || key.code == Home => self.cursor = 0,
             End | Char('e') if ctrl || key.code == End => self.cursor = text.len(),
             Left | Char('b') if ctrl || key.code == Left => self.cursor = prev,
@@ -632,7 +613,7 @@ impl App {
                     _ => {
                         self.outcome = None;
                         self.target_index = 0;
-                        self.pending_edit_targets = targets;
+                        self.mode = Mode::ChooseEditor(targets, self.mode.pane());
                     }
                 }
             }
@@ -817,14 +798,16 @@ impl App {
             _ => {}
         }
         self.target_index = 0;
-        self.editing = true;
+        self.mode = Mode::Browse(Pane::Targets);
         self.preview_scroll = 0;
         self.outcome = None;
     }
 
     pub(super) fn leave_targets(&mut self) {
         self.work.action = Action::Add;
-        self.editing = false;
+        if self.editing() {
+            self.mode = Mode::Browse(Pane::List);
+        }
         self.changes.clear();
         self.target_index = 0;
         self.preview_scroll = 0;
@@ -888,7 +871,7 @@ impl App {
             self.prepare_skills(panel);
         }
         self.overlay_scroll = 0;
-        self.overlay = Some(panel);
+        self.mode = Mode::Popup(panel, self.mode.pane());
     }
 
     fn handle_overlay(&mut self, panel: Overlay, key: KeyEvent) {
@@ -913,7 +896,7 @@ impl App {
         }
         match (ctrl, alt, key.code) {
             (false, false, Char('y')) if panel.is_review() => {
-                self.overlay = None;
+                self.mode.resume();
                 match panel {
                     Overlay::Apply | Overlay::Remove | Overlay::Update
                         if self.active_tab == ActiveTab::Skills =>
@@ -951,8 +934,8 @@ impl App {
                 }
                 self.show(Overlay::Result);
             }
-            (_, _, Esc | Char('q' | '?' | 'n')) | (true, _, Char('g')) => self.overlay = None,
-            (_, _, Enter) if !panel.is_review() => self.overlay = None,
+            (_, _, Esc | Char('q' | '?' | 'n')) | (true, _, Char('g')) => self.mode.resume(),
+            (_, _, Enter) if !panel.is_review() => self.mode.resume(),
             _ => {}
         }
     }
@@ -977,17 +960,14 @@ impl App {
         {
             return;
         }
-        if let Some(panel) = self.overlay {
-            return self.handle_overlay(panel, key);
-        }
-        if self.editing {
-            return self.target_key(key);
-        }
         let cancel = key.code == Esc || (ctrl && key.code == Char('g'));
-        if !self.pending_edit_targets.is_empty() {
-            return self.editor_key(key, cancel);
+        match self.mode {
+            Mode::Popup(panel, _) => return self.handle_overlay(panel, key),
+            Mode::Browse(Pane::Targets) => return self.target_key(key),
+            Mode::ChooseEditor(..) => return self.editor_key(key, cancel),
+            Mode::Search | Mode::Browse(_) => {}
         }
-        if self.expanded && ctrl && matches!(key.code, Char('n' | 'p')) {
+        if self.expanded() && ctrl && matches!(key.code, Char('n' | 'p')) {
             self.preview_scroll = if key.code == Char('n') {
                 self.preview_scroll.saturating_add(1)
             } else {
@@ -995,7 +975,7 @@ impl App {
             };
             return;
         }
-        let focus = if self.search_mode {
+        let focus = if self.search_mode() {
             Focus::Search
         } else {
             Focus::List
@@ -1008,7 +988,7 @@ impl App {
             };
         }
         if ctrl && matches!(key.code, Char('s' | 'r')) {
-            if !self.search_mode {
+            if !self.search_mode() {
                 self.start_search();
             } else if key.code == Char('s') {
                 self.nav_down();
@@ -1017,7 +997,7 @@ impl App {
             }
             return;
         }
-        if self.search_mode {
+        if self.search_mode() {
             return self.edit_query(key);
         }
         if cancel || ctrl || alt {
@@ -1031,21 +1011,21 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if cancel {
-            self.pending_edit_targets.clear();
+            self.mode.resume();
             self.outcome = Some(Outcome::notice("編集を取り消しました。"));
         } else if matches!(key.code, Up | Down) || (ctrl && matches!(key.code, Char('n' | 'p'))) {
-            let count = self.pending_edit_targets.len();
+            let count = self.pending_edit_targets().len();
             let forward = matches!(key.code, Down | Char('n'));
             self.target_index = (self.target_index + if forward { 1 } else { count - 1 }) % count;
         } else {
             let target = match key.code {
-                Enter => self.pending_edit_targets.get(self.target_index).copied(),
+                Enter => self.pending_edit_targets().get(self.target_index).copied(),
                 Char(c) if !ctrl && !alt => TargetName::from_tui_key(c),
                 _ => None,
             };
             if let Some(target) = target {
-                if self.pending_edit_targets.contains(&target) {
-                    self.pending_edit_targets.clear();
+                if self.pending_edit_targets().contains(&target) {
+                    self.mode.resume();
                     self.prepare_mcp_editor(target);
                 } else {
                     self.outcome = Some(Outcome::failure(format!("{target} has no selected MCP in the configured targets; choose another target or Esc")));
@@ -1059,8 +1039,8 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if cancel {
-            if self.expanded {
-                self.expanded = false;
+            if self.expanded() {
+                self.mode = Mode::Browse(Pane::List);
                 self.preview_scroll = 0;
             } else if self.outcome.is_some() {
                 self.outcome = None;
@@ -1076,14 +1056,14 @@ impl App {
         } else {
             match (ctrl, alt, key.code) {
                 (true, _, Char('b')) => {
-                    self.expanded = false;
+                    self.mode = Mode::Browse(Pane::List);
                     self.preview_scroll = 0;
                 }
                 (true, _, Char('f')) if self.active_tab == ActiveTab::Doctor => {
-                    self.expanded = true
+                    self.mode = Mode::Browse(Pane::Details)
                 }
                 (true, _, Char('f')) => {
-                    self.expanded = false;
+                    self.mode = Mode::Browse(Pane::List);
                     self.begin_targets();
                 }
                 (true, _, Char('l')) => {
@@ -1093,6 +1073,14 @@ impl App {
                 _ => {}
             }
         }
+    }
+
+    fn toggle_details(&mut self) {
+        self.mode = Mode::Browse(if self.expanded() {
+            Pane::List
+        } else {
+            Pane::Details
+        });
     }
 
     fn list_key(&mut self, code: KeyCode) {
@@ -1127,18 +1115,18 @@ impl App {
                 self.select(0);
             }
             Left => {
-                self.expanded = false;
+                self.mode = Mode::Browse(Pane::List);
                 self.preview_scroll = 0;
             }
             Right | Enter if doctor => {
-                self.expanded = !self.expanded;
+                self.toggle_details();
                 self.preview_scroll = 0;
             }
-            Char(' ' | 'a') if self.active_tab == ActiveTab::Skills && !self.expanded => {
+            Char(' ' | 'a') if self.active_tab == ActiveTab::Skills && !self.expanded() => {
                 self.mark_skills(code == Char('a'))
             }
             Char('m') if skills => {
-                self.expanded = false;
+                self.mode = Mode::Browse(Pane::List);
                 self.work.matrix = !self.work.matrix;
             }
             Char('[') if skills && self.work.matrix => {
@@ -1157,7 +1145,7 @@ impl App {
             Char('h') if skills => self.local_menu(Overlay::History),
             Char('z') if skills => self.local_menu(Overlay::Undo),
             Char('d' | 'u') if !self.marked.is_empty() => {
-                self.expanded = false;
+                self.mode = Mode::Browse(Pane::List);
                 self.work.action = if code == Char('d') {
                     Action::Remove
                 } else {
@@ -1171,15 +1159,15 @@ impl App {
                 ));
             }
             Right | Enter | Char(' ') if !doctor => {
-                self.expanded = false;
+                self.mode = Mode::Browse(Pane::List);
                 self.begin_targets();
             }
             Char('i') => {
-                self.expanded = !self.expanded;
+                self.toggle_details();
                 self.preview_scroll = 0;
             }
             PageDown | Char('J') => {
-                self.expanded = true;
+                self.mode = Mode::Browse(Pane::Details);
                 self.preview_scroll = self.preview_scroll.saturating_add(5)
             }
             PageUp | Char('K') => self.preview_scroll = self.preview_scroll.saturating_sub(5),
@@ -1318,14 +1306,14 @@ pub fn run_tui_tab(
                 }
             }
             Event::Mouse(mouse) => app.handle_mouse(mouse),
-            Event::Paste(text) if app.overlay == Some(Overlay::Save) => {
+            Event::Paste(text) if app.overlay() == Some(Overlay::Save) => {
                 app.work.name.extend(
                     text.chars()
                         .filter(|c| !c.is_control())
                         .take(48usize.saturating_sub(app.work.name.chars().count())),
                 );
             }
-            Event::Paste(text) if app.search_mode => {
+            Event::Paste(text) if app.search_mode() => {
                 let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                 app.search_query.insert_str(app.cursor, &clean);
                 app.cursor += clean.len();

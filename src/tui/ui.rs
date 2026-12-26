@@ -94,7 +94,7 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         } else {
             format!(" {} {} ", i + 1, tab_name(*tab))
         };
-        if !app.editing && !app.search_mode && app.pending_edit_targets.is_empty() {
+        if app.browsing() {
             let x = tabs.iter().map(|s| s.content.width() as u16).sum();
             app.work.hits.keys.push((
                 Rect::new(x, nav.y, label.width() as u16, 1),
@@ -116,7 +116,7 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
     );
     let [place, hint] = Layout::horizontal([
         C::Min(1),
-        C::Length(if !app.editing && context.width >= 54 {
+        C::Length(if !app.editing() && context.width >= 54 {
             15
         } else {
             0
@@ -132,7 +132,7 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         place,
     );
     f.render_widget(Paragraph::new(" H  範囲を切替").style(fg(DIM)), hint);
-    if app.editing {
+    if app.editing() {
         f.render_widget(
             Paragraph::new(if app.marked.is_empty() {
                 format!(" 変更予定  {}件    まだ反映していません", app.changes.len())
@@ -154,7 +154,7 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     let [query, filter] = Layout::horizontal([C::Min(1), C::Length(16)]).areas(search);
-    if !app.search_mode && app.pending_edit_targets.is_empty() {
+    if !app.captures_text_or_choice() {
         app.work.hits.keys.extend([
             (hint, KeyCode::Char('H')),
             (query, KeyCode::Char('/')),
@@ -162,8 +162,12 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         ]);
     }
     let mut text = app.search_query.as_str();
-    let prefix = if app.search_mode { " 検索  " } else { " /  " };
-    if app.search_mode {
+    let prefix = if app.search_mode() {
+        " 検索  "
+    } else {
+        " /  "
+    };
+    if app.search_mode() {
         let mut before = &text[..app.cursor];
         while before.width() + prefix.width() >= query.width as usize && !before.is_empty() {
             let n = before.chars().next().unwrap().len_utf8();
@@ -179,7 +183,7 @@ fn header(f: &mut Frame, app: &mut App, area: Rect) {
         };
     }
     f.render_widget(
-        Paragraph::new(format!("{prefix}{text}")).style(if app.search_mode {
+        Paragraph::new(format!("{prefix}{text}")).style(if app.search_mode() {
             bold(GOLD).bg(SEL)
         } else {
             fg(TEXT).bg(PANEL)
@@ -232,7 +236,7 @@ fn list(f: &mut Frame, app: &mut App, area: Rect) {
                 n
             )
         },
-        !app.editing,
+        !app.editing(),
     );
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -295,16 +299,12 @@ fn list(f: &mut Frame, app: &mut App, area: Rect) {
             ]))
         })
         .collect();
-    let state = match app.active_tab {
-        ActiveTab::Skills => &mut app.skill_list_state,
-        ActiveTab::Mcp => &mut app.mcp_list_state,
-        ActiveTab::Plugins => &mut app.plugin_list_state,
-        ActiveTab::Doctor => &mut app.check_list_state,
-    };
+    let editing = app.editing();
+    let state = app.selection.state(app.active_tab);
     f.render_stateful_widget(
         List::new(items)
             .highlight_symbol("› ")
-            .highlight_style(bold(TEXT).bg(if app.editing { PANEL } else { SEL })),
+            .highlight_style(bold(TEXT).bg(if editing { PANEL } else { SEL })),
         inner,
         state,
     );
@@ -347,7 +347,7 @@ fn destinations(f: &mut Frame, app: &App, single: Option<Row>, area: Rect) -> (R
     } else {
         "配布先"
     };
-    let mut block = frame(title.into(), app.editing);
+    let mut block = frame(title.into(), app.editing());
     if app.shares_project_files() && targets.len() != app.targets.len() {
         block = block.title_bottom(span(" 同じアプリの全プロファイルで共有 ", DIM));
     }
@@ -376,7 +376,7 @@ fn destinations(f: &mut Frame, app: &App, single: Option<Row>, area: Rect) -> (R
         name,
     );
     let mut state = ratatui::widgets::ListState::default();
-    if app.editing {
+    if app.editing() {
         state.select(Some(app.target_index));
     }
     let items: Vec<_> = targets
@@ -561,13 +561,13 @@ fn scroll_panel(
 
 fn guide(f: &mut Frame, app: &App, area: Rect) {
     let narrow = area.width < 66;
-    let (next, more) = if app.search_mode {
+    let (next, more) = if app.search_mode() {
         ("検索語を入力  Enter で決定", "↑↓ 候補   Esc 取り消す")
-    } else if !app.pending_edit_targets.is_empty() {
+    } else if !app.pending_edit_targets().is_empty() {
         ("↑↓ 編集先を選択   Enter 編集", "Esc 戻る")
-    } else if app.expanded {
+    } else if app.expanded() {
         ("Ctrl+N/P スクロール  ← 戻る", "↑↓ 前後の項目   ? ヘルプ")
-    } else if app.editing && !app.marked.is_empty() {
+    } else if app.editing() && !app.marked.is_empty() {
         if narrow {
             ("↑↓ 移動  Space 選択  a 全選択", "Enter 確認  ← 戻る")
         } else {
@@ -576,7 +576,7 @@ fn guide(f: &mut Frame, app: &App, area: Rect) {
                 "Enter 変更内容を確認   ← 一覧へ戻る   ? 操作方法",
             )
         }
-    } else if app.editing {
+    } else if app.editing() {
         if narrow {
             ("↑↓ 選択  Space 切替", "Enter 確認   ← 戻る")
         } else {
@@ -1028,19 +1028,18 @@ fn draw(f: &mut Frame, app: &mut App) -> Option<usize> {
         );
         return None;
     }
-    if let Some(panel) = app.overlay {
+    if let Some(panel) = app.overlay() {
         popup(f, app, panel);
         return None;
     }
-    let message = app.outcome.is_some() || !app.pending_edit_targets.is_empty();
+    let message = app.outcome.is_some() || !app.pending_edit_targets().is_empty();
     let [top, tools, body, status, bottom] = Layout::vertical([
         C::Length(3),
         C::Length(u16::from(
             area.height >= 12
                 && app.active_tab == ActiveTab::Skills
-                && !app.expanded
-                && !app.search_mode
-                && app.pending_edit_targets.is_empty(),
+                && !app.expanded()
+                && !app.captures_text_or_choice(),
         )),
         C::Min(4),
         C::Length(u16::from(message)),
@@ -1049,7 +1048,7 @@ fn draw(f: &mut Frame, app: &mut App) -> Option<usize> {
     .areas(area);
     header(f, app, top);
     if tools.height > 0 {
-        let choices: &[(char, &str)] = if app.editing {
+        let choices: &[(char, &str)] = if app.editing() {
             &[(' ', "選択"), ('\n', "確認"), ('\x1b', "戻る")]
         } else if !app.marked.is_empty() {
             &[
@@ -1094,7 +1093,7 @@ fn draw(f: &mut Frame, app: &mut App) -> Option<usize> {
     }
     let mut page_size = body.height.saturating_sub(2).max(1) as usize;
     let wide = area.width >= 74;
-    let (left, right) = if app.expanded || (!wide && app.editing) {
+    let (left, right) = if app.expanded() || (!wide && app.editing()) {
         (Rect::default(), body)
     } else if wide {
         let [a, b] = Layout::horizontal([C::Percentage(47), C::Percentage(53)]).areas(body);
@@ -1102,18 +1101,18 @@ fn draw(f: &mut Frame, app: &mut App) -> Option<usize> {
     } else {
         (body, Rect::default())
     };
-    if app.work.matrix && app.active_tab == ActiveTab::Skills && !app.editing && !app.expanded {
+    if app.work.matrix && app.active_tab == ActiveTab::Skills && !app.editing() && !app.expanded() {
         page_size = matrix::draw(f, app, body);
     } else {
         if left.width > 0 {
             list(f, app, left);
         }
         if right.width > 0 {
-            if !app.marked.is_empty() && !app.expanded {
+            if !app.marked.is_empty() && !app.expanded() {
                 (app.work.hits.targets, app.work.hits.target_offset) =
                     destinations(f, app, None, right);
             } else if let Some(&row) = app.rows().get(app.index()) {
-                if app.expanded || app.active_tab == ActiveTab::Doctor {
+                if app.expanded() || app.active_tab == ActiveTab::Doctor {
                     let lines = details(app, row);
                     app.preview_scroll = scroll_panel(
                         f,
@@ -1121,7 +1120,7 @@ fn draw(f: &mut Frame, app: &mut App) -> Option<usize> {
                         "詳細".into(),
                         lines,
                         app.preview_scroll,
-                        app.expanded,
+                        app.expanded(),
                     );
                 } else {
                     (app.work.hits.targets, app.work.hits.target_offset) =
@@ -1130,7 +1129,7 @@ fn draw(f: &mut Frame, app: &mut App) -> Option<usize> {
             }
         }
     }
-    if let Some(t) = app.pending_edit_targets.get(app.target_index) {
+    if let Some(t) = app.pending_edit_targets().get(app.target_index) {
         f.render_widget(
             Paragraph::new(format!(" 編集先  {}", t.display_name())).style(bold(GOLD)),
             status,

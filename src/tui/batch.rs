@@ -13,7 +13,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(i, skill)| {
-                (all_visible || *i == self.selected_skill_index)
+                (all_visible || *i == self.index())
                     && skill.source == crate::types::ResourceSource::Catalog
             })
             .map(|(_, skill)| skill.name.clone())

@@ -1,6 +1,7 @@
 pub mod app;
 mod batch;
 mod matrix;
+mod mode;
 mod mouse;
 mod navigation;
 mod outcome;

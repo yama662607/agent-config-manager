@@ -135,11 +135,14 @@ fn extract_mcp_entry(
 }
 
 pub fn raw_servers(path: &Path) -> anyhow::Result<Map<String, Value>> {
-    let patches = read_patch_list(path)?;
+    Ok(servers_from_patches(&read_patch_list(path)?))
+}
+
+fn servers_from_patches(patches: &[serde_yaml::Value]) -> Map<String, Value> {
     let mut servers = Map::new();
 
     let mut overrides_disabled: HashMap<String, bool> = HashMap::new();
-    for patch in &patches {
+    for patch in patches {
         if let Some(id) = patch.get("id").and_then(serde_yaml::Value::as_str) {
             if let Some(d) = patch.get("disabled").and_then(serde_yaml::Value::as_bool) {
                 overrides_disabled.insert(id.to_string(), d);
@@ -147,7 +150,7 @@ pub fn raw_servers(path: &Path) -> anyhow::Result<Map<String, Value>> {
         }
     }
 
-    for patch in &patches {
+    for patch in patches {
         if let Some(insert_seq) = patch.get("insert").and_then(serde_yaml::Value::as_sequence) {
             for entry in insert_seq {
                 extract_mcp_entry(entry, &overrides_disabled, &mut servers);
@@ -157,7 +160,7 @@ pub fn raw_servers(path: &Path) -> anyhow::Result<Map<String, Value>> {
         }
     }
 
-    Ok(servers)
+    servers
 }
 
 /// Replace the fields ACM manages and keep every other field of the entry and its config.
@@ -194,8 +197,11 @@ fn merge_entry(previous: &serde_yaml::Value, managed: &serde_yaml::Mapping) -> s
 
 pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> {
     let mut patches = read_patch_list(path)?;
-    let expected_id = format!("mcp-{key}");
+    put_patch(&mut patches, key, server);
+    write_patch_list(path, &patches)
+}
 
+fn managed_entry(key: &str, expected_id: &str, server: &Value) -> serde_yaml::Mapping {
     let mut config_map = serde_yaml::Mapping::new();
     config_map.insert("serverName".into(), key.into());
 
@@ -233,15 +239,21 @@ pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> 
     }
 
     let mut managed = serde_yaml::Mapping::new();
-    managed.insert("id".into(), expected_id.clone().into());
+    managed.insert("id".into(), expected_id.into());
     managed.insert("name".into(), "@deepseek-ai/dsh-mcp-client".into());
     if !enabled {
         managed.insert("disabled".into(), true.into());
     }
     managed.insert("config".into(), config_map.into());
 
+    managed
+}
+
+fn put_patch(patches: &mut Vec<serde_yaml::Value>, key: &str, server: &Value) {
+    let expected_id = format!("mcp-{key}");
+    let managed = managed_entry(key, &expected_id, server);
     let mut updated = false;
-    for patch in &mut patches {
+    for patch in patches.iter_mut() {
         if let Some(seq) = patch
             .get_mut("insert")
             .and_then(serde_yaml::Value::as_sequence_mut)
@@ -264,7 +276,7 @@ pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> 
 
     if !updated {
         let mut inserted = false;
-        for patch in &mut patches {
+        for patch in patches.iter_mut() {
             if patch.get("id").is_none() {
                 if let Some(seq) = patch
                     .get_mut("insert")
@@ -291,8 +303,6 @@ pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> 
         p.get("id").and_then(serde_yaml::Value::as_str) != Some(&expected_id)
             || p.get("name").is_some()
     });
-
-    write_patch_list(path, &patches)
 }
 
 pub fn delete_server(path: &Path, key: &str) -> anyhow::Result<()> {
@@ -300,9 +310,14 @@ pub fn delete_server(path: &Path, key: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     let mut patches = read_patch_list(path)?;
+    delete_patch(&mut patches, key);
+    write_patch_list(path, &patches)
+}
+
+fn delete_patch(patches: &mut Vec<serde_yaml::Value>, key: &str) {
     let expected_id = format!("mcp-{key}");
 
-    for patch in &mut patches {
+    for patch in patches.iter_mut() {
         if let Some(seq) = patch
             .get_mut("insert")
             .and_then(serde_yaml::Value::as_sequence_mut)
@@ -325,8 +340,6 @@ pub fn delete_server(path: &Path, key: &str) -> anyhow::Result<()> {
         }
         true
     });
-
-    write_patch_list(path, &patches)
 }
 
 pub fn set_server_enabled(path: &Path, name: &str, enabled: bool) -> anyhow::Result<()> {
@@ -338,4 +351,48 @@ pub fn set_server_enabled(path: &Path, name: &str, enabled: bool) -> anyhow::Res
         .with_context(|| ErrorCode::NotFound.says(format!("MCP server not found: {name}")))?;
     server["enabled"] = json!(enabled);
     put_server(path, &key, &server)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn patch_edits_keep_other_entries_and_unknown_settings() {
+        let mut patches: Vec<serde_yaml::Value> = serde_yaml::from_str(
+            r#"
+- insert:
+  - id: mcp-x
+    name: "@deepseek-ai/dsh-mcp-client"
+    future: keep
+    config:
+      serverName: x
+      command: old
+      extra: keep
+  - id: other
+    name: unrelated
+"#,
+        )
+        .unwrap();
+        let other = patches[0]["insert"][1].clone();
+        put_patch(&mut patches, "x", &json!({"command":"new","enabled":false}));
+        let servers = servers_from_patches(&patches);
+        assert_eq!(servers["x"]["command"], "new");
+        assert_eq!(servers["x"]["enabled"], false);
+        assert_eq!(patches[0]["insert"][0]["future"], "keep");
+        assert_eq!(patches[0]["insert"][0]["config"]["extra"], "keep");
+        delete_patch(&mut patches, "x");
+        assert_eq!(patches[0]["insert"].as_sequence().unwrap(), &[other]);
+    }
+
+    #[test]
+    fn inserted_url_and_later_disable_override_are_read_together() {
+        let mut patches = Vec::new();
+        put_patch(&mut patches, "x", &json!({"url":"https://example.com"}));
+        patches.push(serde_yaml::from_str("id: mcp-x\ndisabled: true").unwrap());
+        let servers = servers_from_patches(&patches);
+        assert_eq!(servers["x"]["enabled"], false);
+        assert_eq!(servers["x"]["url"], "https://example.com");
+        delete_patch(&mut patches, "x");
+        assert!(patches.is_empty());
+    }
 }

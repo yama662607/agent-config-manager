@@ -543,7 +543,7 @@ fn preview_source(
                         )
                     })
                     .transpose()?;
-                let mut plan = crate::core::skill_history::plan_placement(
+                let mut plan = crate::core::skill::deployment::plan_placement(
                     &root,
                     target,
                     id,

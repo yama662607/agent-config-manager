@@ -84,7 +84,7 @@ pub fn copy_skill_dir_to_config_with_options<P: AsRef<Path>, Q: AsRef<Path>>(
     mode: SkillPlacementMode,
     force: bool,
 ) -> anyhow::Result<PathBuf> {
-    crate::core::skill_history::deploy_skill(
+    crate::core::skill::deployment::deploy_skill(
         project_root.as_ref(),
         target,
         skill_id,

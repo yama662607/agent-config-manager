@@ -1,7 +1,7 @@
 //! Bulk selection. Marks use catalog names, never filtered row offsets.
 use super::app::App;
 use crate::adapters::grok::is_skill_path_registered;
-use crate::core::skill_history::tracked::Action;
+use crate::core::skill::deployment::tracked::Action;
 use crate::paths::{get_agent_mcp_config_path, get_catalog_skills_dir};
 use crate::types::{SkillStatus, TargetName};
 

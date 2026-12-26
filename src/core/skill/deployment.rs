@@ -208,6 +208,12 @@ fn check_destination(scope: &Scope, restoring: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn lock_destination(scope: &Scope, restoring: bool) -> anyhow::Result<FileLock> {
+    let lock = FileLock::acquire(&resource_lock_path(&scope.destination))?;
+    check_destination(scope, restoring)?;
+    Ok(lock)
+}
+
 fn check_source(scope: &Scope, source: &Path) -> anyhow::Result<()> {
     let source = source
         .canonicalize()
@@ -327,31 +333,72 @@ fn write_baseline(scope: &Scope, value: Option<&Tree>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn changes(before: Option<&Tree>, after: Option<&Tree>) -> Value {
+#[derive(Serialize)]
+pub(crate) struct Changes {
+    added: Vec<String>,
+    removed: Vec<String>,
+    modified: Vec<String>,
+}
+
+fn changes(before: Option<&Tree>, after: Option<&Tree>) -> Changes {
     let empty = Tree::new();
     let before = before.unwrap_or(&empty);
     let after = after.unwrap_or(&empty);
     let added: Vec<_> = after
         .keys()
         .filter(|key| !before.contains_key(*key))
+        .cloned()
         .collect();
     let removed: Vec<_> = before
         .keys()
         .filter(|key| !after.contains_key(*key))
+        .cloned()
         .collect();
     let modified: Vec<_> = after
         .iter()
         .filter(|(key, entry)| before.get(*key).is_some_and(|old| old != *entry))
         .map(|(key, _)| key)
+        .cloned()
         .collect();
-    json!({"added": added, "removed": removed, "modified": modified})
+    Changes {
+        added,
+        removed,
+        modified,
+    }
 }
 
-fn conflict(
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+enum Conflict {
+    LocalEdits,
+    NoBaseline,
+}
+
+impl Conflict {
+    fn message(self) -> &'static str {
+        match self {
+            Self::LocalEdits => "Local edits differ from the last deployment; use --force to back up and replace them",
+            Self::NoBaseline => "Existing copy differs and has no deployment baseline; use --force to back up and replace it",
+        }
+    }
+}
+
+fn unchanged_copy(placement: SkillPlacementMode, current: Option<&Tree>, desired: &Tree) -> bool {
+    placement == SkillPlacementMode::Copy && current == Some(desired)
+}
+
+// A tracked copy also needs a receipt to undo a first deployment.
+fn needs_backup(
+    placement: SkillPlacementMode,
     current: Option<&Tree>,
-    deployed: Option<&Tree>,
     desired: &Tree,
-) -> Option<&'static str> {
+    tracked: bool,
+) -> bool {
+    !unchanged_copy(placement, current, desired)
+        && ((tracked && placement == SkillPlacementMode::Copy)
+            || current.is_some_and(|v| v.get("").is_some_and(|e| e.kind != "link")))
+}
+
+fn conflict(current: Option<&Tree>, deployed: Option<&Tree>, desired: &Tree) -> Option<Conflict> {
     let current = current?;
     if current == desired {
         return None;
@@ -361,8 +408,8 @@ fn conflict(
     }
     match deployed {
         Some(previous) if current == previous => None,
-        Some(_) => Some("Local edits differ from the last deployment; use --force to back up and replace them"),
-        None => Some("Existing copy differs and has no deployment baseline; use --force to back up and replace it"),
+        Some(_) => Some(Conflict::LocalEdits),
+        None => Some(Conflict::NoBaseline),
     }
 }
 
@@ -428,13 +475,10 @@ pub(crate) fn plan_placement(
             Action::Copy
         },
         changes: changes(current.as_ref(), Some(&desired)),
-        conflict,
+        conflict: conflict.map(Conflict::message),
         blocked: conflict.is_some() && !force,
         forced: force && conflict.is_some(),
-        backup_required: current
-            .as_ref()
-            .is_some_and(|v| v.get("").is_some_and(|e| e.kind == "directory"))
-            && (placement == SkillPlacementMode::Link || current.as_ref() != Some(&desired)),
+        backup_required: needs_backup(placement, current.as_ref(), &desired, false),
         baseline_known: previous.is_some(),
         baseline_will_be_recorded: placement == SkillPlacementMode::Copy
             && previous.as_ref() != Some(&desired),
@@ -447,8 +491,7 @@ pub(crate) fn plan_placement(
 pub fn remove_skill_placement(root: &Path, target: TargetName, skill: &str) -> anyhow::Result<()> {
     let scope = Scope::new(root, target, skill)?;
     check_destination(&scope, false)?;
-    let _lock = FileLock::acquire(&resource_lock_path(&scope.destination))?;
-    check_destination(&scope, false)?;
+    let _lock = lock_destination(&scope, false)?;
     crate::core::placement::remove_path(&scope.destination)
 }
 
@@ -713,8 +756,7 @@ pub fn deploy_skill(
     {
         bail!("Source and destination are the same directory");
     }
-    let _lock = FileLock::acquire(&resource_lock_path(&scope.destination))?;
-    check_destination(&scope, false)?;
+    let _lock = lock_destination(&scope, false)?;
     check_source(&scope, source)?;
     let desired = tree(source, true)?.context("Missing skill source")?;
     let current = tree(&scope.destination, false)?;
@@ -722,10 +764,14 @@ pub fn deploy_skill(
     check_placement_type(current.as_ref(), true)?;
     if let Some(reason) = conflict(current.as_ref(), previous.as_ref(), &desired) {
         if !force {
-            bail!("Skill {skill} for {target}: {reason}");
+            let message = format!("Skill {skill} for {target}: {}", reason.message());
+            if reason == Conflict::LocalEdits {
+                bail!(ErrorCode::Conflict.says(message));
+            }
+            bail!(message);
         }
     }
-    if placement == SkillPlacementMode::Copy && current.as_ref() == Some(&desired) {
+    if unchanged_copy(placement, current.as_ref(), &desired) {
         write_baseline(&scope, Some(&desired))?;
         return Ok(scope.destination);
     }
@@ -762,9 +808,7 @@ fn install_payload(
     if placement == SkillPlacementMode::Copy && &after != desired {
         bail!("Skill source changed during preparation; retry the operation");
     }
-    let id = if (tracked && placement == SkillPlacementMode::Copy)
-        || current.is_some_and(|v| v.get("").is_some_and(|e| e.kind != "link"))
-    {
+    let id = if needs_backup(placement, current, desired, tracked) {
         Some(save_backup(
             scope,
             "deployment",
@@ -859,9 +903,8 @@ pub fn restore_skill_backup(
     let _lock = if dry_run {
         None
     } else {
-        Some(FileLock::acquire(&resource_lock_path(&scope.destination))?)
+        Some(lock_destination(&scope, true)?)
     };
-    check_destination(&scope, true)?;
     let backup = read_backup(&scope, id)?;
     let payload = scope.directory()?.join("backups").join(id).join("payload");
     if tree(&payload, false)? != backup.before {
@@ -934,13 +977,29 @@ mod tests {
         let before = directory(&[("same", "1"), ("edited", "1"), ("gone", "1")]);
         let after = directory(&[("same", "1"), ("edited", "2"), ("new", "1")]);
         assert_eq!(
-            changes(Some(&before), Some(&after)),
+            json!(changes(Some(&before), Some(&after))),
             json!({"added":["new"],"removed":["gone"],"modified":["edited"]})
         );
         assert_eq!(
-            changes(None, Some(&directory(&[("a", "1")]))),
+            json!(changes(None, Some(&directory(&[("a", "1")])))),
             json!({"added":["","a"],"removed":[],"modified":[]})
         );
+    }
+
+    #[test]
+    fn backups_preserve_replacements_and_allow_undoing_a_new_copy() {
+        use SkillPlacementMode::{Copy, Link};
+        let desired = directory(&[("a", "new")]);
+        let current = directory(&[("a", "old")]);
+        let link = Tree::from([(String::new(), entry("link", None))]);
+        assert!(!needs_backup(Copy, None, &desired, false));
+        assert!(needs_backup(Copy, None, &desired, true));
+        for tracked in [false, true] {
+            assert!(!needs_backup(Copy, Some(&desired), &desired, tracked));
+            assert!(needs_backup(Copy, Some(&current), &desired, tracked));
+            assert!(needs_backup(Link, Some(&desired), &desired, tracked));
+            assert!(!needs_backup(Link, Some(&link), &desired, tracked));
+        }
     }
 
     #[test]
@@ -955,9 +1014,11 @@ mod tests {
         assert_eq!(conflict(Some(&deployed), Some(&deployed), &desired), None);
         assert!(conflict(Some(&edited), Some(&deployed), &desired)
             .unwrap()
+            .message()
             .contains("Local edits"));
         assert!(conflict(Some(&edited), None, &desired)
             .unwrap()
+            .message()
             .contains("no deployment baseline"));
     }
 }

@@ -11,6 +11,6 @@ pub mod provider_command;
 pub mod publish;
 pub mod redact;
 pub mod skill;
-pub mod skill_history;
+pub use skill::deployment as skill_history;
 pub mod skill_source;
 pub mod validate;

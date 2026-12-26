@@ -1,8 +1,8 @@
+use super::deployment::Changes;
 use crate::core::placement::SkillPlacementMode;
 use crate::paths::{get_agent_mcp_config_path, get_catalog_skills_dir};
 use crate::types::TargetName;
 use serde::Serialize;
-use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +21,7 @@ pub(crate) enum Action {
 pub(crate) struct DirectoryPlan {
     pub path: PathBuf,
     pub action: Action,
-    pub changes: Value,
+    pub changes: Changes,
     pub conflict: Option<&'static str>,
     pub blocked: bool,
     pub forced: bool,

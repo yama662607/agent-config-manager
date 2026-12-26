@@ -2,7 +2,8 @@ use crate::adapters::get_mcp_servers;
 use crate::catalog::store::get_mcp;
 use crate::core::mcp::catalog_recipe;
 use crate::core::plugin::{
-    catalog_plugin_ids, digest_plugin, parse_plugin_dir, plugin_import, plugin_metadata, MANIFESTS,
+    catalog_plugin_ids, digest_plugin, load_plugin_metadata, parse_plugin_dir, plugin_import,
+    MANIFESTS,
 };
 use crate::core::skill_source::import_skill;
 use crate::paths::{
@@ -344,8 +345,8 @@ pub struct PluginDrift {
 pub fn plugin_drift() -> anyhow::Result<Vec<PluginDrift>> {
     let mut drift = Vec::new();
     for id in catalog_plugin_ids()? {
-        let meta = plugin_metadata(&id)?;
-        if let Some(source) = meta.get("sourcePath").and_then(Value::as_str) {
+        let meta = load_plugin_metadata(&id)?;
+        if let Some(source) = meta.source.source_path.as_ref().and_then(Value::as_str) {
             let source = crate::paths::expand_home(source);
             let digest = if source.is_dir() {
                 Some(digest_plugin(&source)?)
@@ -354,7 +355,9 @@ pub fn plugin_drift() -> anyhow::Result<Vec<PluginDrift>> {
             };
             let state = if digest.is_none() {
                 DriftState::Missing
-            } else if digest.as_deref() == meta.get("sourceDigest").and_then(Value::as_str) {
+            } else if digest.as_deref()
+                == meta.source.source_digest.as_ref().and_then(Value::as_str)
+            {
                 DriftState::Current
             } else {
                 DriftState::Changed

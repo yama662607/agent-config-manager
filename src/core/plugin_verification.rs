@@ -1,8 +1,8 @@
 //! Explicit, bounded observation of native plugin state. Observations never activate plugins.
 use super::operations::OperationFailure;
 use super::plugin::{
-    catalog_plugin_ids, installation_key, legacy_home_applies, native_operation_lock,
-    parse_plugin_dir, plugin_metadata, update_metadata, validate_plugin_id, MARKETPLACE,
+    catalog_plugin_ids, installation_key, load_plugin_metadata, native_operation_lock,
+    parse_plugin_dir, update_metadata, validate_plugin_id, MARKETPLACE,
 };
 use super::process::{run_bounded, Limits};
 use super::redact::redact_text;
@@ -10,7 +10,7 @@ use crate::paths::{
     expand_home, format_home_path, get_catalog_dir, get_catalog_plugin_dir, is_home_scope,
     read_acm_config,
 };
-use crate::storage::object_at;
+
 use crate::types::TargetName;
 use anyhow::{bail, Context};
 use serde::Serialize;
@@ -282,7 +282,7 @@ struct TargetReport {
     observed: Observation,
     target: TargetName,
     recorded: bool,
-    recorded_enabled: Value,
+    recorded_enabled: Option<bool>,
     reconciled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     reconcile_error: Option<String>,
@@ -514,19 +514,11 @@ pub fn verify_plugins(
         })
         .collect();
     for id in ids {
-        let metadata = plugin_metadata(&id)?;
+        let metadata = load_plugin_metadata(&id)?;
         let mut observations = Vec::new();
         for &target in targets {
             let key = installation_key(root, target);
-            let recorded = metadata
-                .get("nativeInstallations")
-                .and_then(|v| v.get(&key))
-                .is_some()
-                || legacy_home_applies(root, target)
-                    && metadata
-                        .get("installedFor")
-                        .and_then(Value::as_array)
-                        .is_some_and(|values| values.contains(&json!(target)));
+            let recorded = metadata.recorded(root, target, &key);
             let observed = match &listings[target.as_str()] {
                 Ok(listing) => observe(root, &id, target, listing),
                 Err(reason) => Observation::new(ObservedState::Unknown, None, reason),
@@ -535,12 +527,7 @@ pub fn verify_plugins(
                 observed,
                 target,
                 recorded,
-                recorded_enabled: metadata
-                    .get("nativeInstallations")
-                    .and_then(|v| v.get(&key))
-                    .and_then(|v| v.get("enabled"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
+                recorded_enabled: metadata.installation(&key).and_then(|i| i.enabled),
                 reconciled: false,
                 reconcile_error: None,
             };
@@ -550,43 +537,26 @@ pub fn verify_plugins(
             } else if reconcile && (recorded || observed.installed == Some(true)) {
                 let mutation = update_metadata(&id, |entry| {
                     if observed.installed == Some(false) {
-                        // An absent, unrecorded resource must not create metadata merely by verification.
-                        if let Some(installs) = entry
-                            .get_mut("nativeInstallations")
-                            .and_then(Value::as_object_mut)
-                        {
-                            installs.remove(&key);
-                        }
-                        if legacy_home_applies(root, target) {
-                            if let Some(legacy) =
-                                entry.get_mut("installedFor").and_then(Value::as_array_mut)
-                            {
-                                legacy.retain(|value| value != &json!(target));
-                            }
-                        }
+                        entry.forget(root, target, &key);
                     } else {
-                        let installs = object_at(entry, "nativeInstallations")?;
-                        let installation = installs.entry(&key).or_insert_with(
-                            || json!({"target":target,"root":format_home_path(root)}),
-                        );
-                        let installation = installation
-                            .as_object_mut()
-                            .context("Invalid native installation metadata")?;
-                        installation
-                            .insert("verifiedAt".into(), json!(chrono::Utc::now().to_rfc3339()));
-                        installation.insert("verificationState".into(), json!(observed.state));
+                        let installation =
+                            entry.installations_mut().entry(key).or_insert_with(|| {
+                                let mut record = super::plugin::NativeInstallation::default();
+                                record.target = Some(json!(target));
+                                record.root = Some(json!(format_home_path(root)));
+                                record
+                            });
+                        installation.verified_at = Some(json!(chrono::Utc::now().to_rfc3339()));
+                        installation.verification_state = Some(json!(observed.state));
                         if let Some(enabled) = observed.enabled {
-                            installation.insert("enabled".into(), json!(enabled));
+                            installation.enabled = Some(enabled);
                             if enabled {
-                                installation.remove("activationPending");
+                                installation.activation_pending = None;
                             }
                         }
-                        // Preserve any historical recorded state when the current CLI cannot
-                        // expose it. A new unknown observation must not imply enabled=true.
-                        installation.insert(
-                            "verifiedEnabledKnown".into(),
-                            json!(observed.enabled.is_some()),
-                        );
+                        // An unknown observation must not erase historical activation state.
+                        installation.verified_enabled_known =
+                            Some(json!(observed.enabled.is_some()));
                     }
                     Ok(())
                 });
@@ -617,11 +587,13 @@ pub fn compatibility_report(id: &str, targets: &[TargetName]) -> anyhow::Result<
     validate_plugin_id(id)?;
     let source = get_catalog_plugin_dir(id);
     let info = parse_plugin_dir(&source)?;
-    let metadata = plugin_metadata(id)?;
+    let metadata = load_plugin_metadata(id)?;
     let mut capabilities = BTreeSet::new();
     if !info.skills.is_empty()
         || metadata
-            .get("skills")
+            .source
+            .skills
+            .as_ref()
             .and_then(Value::as_array)
             .is_some_and(|v| !v.is_empty())
     {

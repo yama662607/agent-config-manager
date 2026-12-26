@@ -889,3 +889,19 @@ fn imported_skill_names_follow_the_rule_used_by_every_other_skill_command() {
     f.ok(&["-g", "skill", "remove", "has space"]);
     assert!(!f.catalog.join("skills/has space").exists());
 }
+
+#[test]
+fn project_scope_survives_catalog_flag_on_a_nested_plugin_command() {
+    let f = Fixture::new();
+    // Explicit project discovery refuses to treat HOME itself as a project.
+    let out = f
+        .command()
+        .current_dir(&f.home)
+        .args(["--project", "plugin", "list", "--catalog"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "project discovery was skipped");
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("Use --home"));
+}

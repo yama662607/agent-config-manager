@@ -2,8 +2,7 @@ mod args;
 mod mcp;
 mod plugin;
 mod skill;
-use crate::core::operations::{error_code, OperationFailure, OperationReport};
-use crate::core::redact::redact_text;
+use crate::core::operations::{collect_targets, Envelope};
 use crate::error::ErrorCode;
 use crate::paths::*;
 use crate::types::TargetName;
@@ -23,7 +22,7 @@ pub struct ContextOptions {
     pub targets: Vec<TargetName>,
     targets_explicit: bool,
     output_value: RefCell<Option<Value>>,
-    outcomes: RefCell<Vec<Value>>,
+    outcomes: RefCell<Vec<Envelope>>,
 }
 impl ContextOptions {
     pub fn root(&self) -> anyhow::Result<PathBuf> {
@@ -41,19 +40,7 @@ impl ContextOptions {
         }
     }
     pub fn output(&self, value: impl Serialize) -> anyhow::Result<()> {
-        let mut value = serde_json::to_value(value)?;
-        let reports = self.outcomes.borrow();
-        if !reports.is_empty() {
-            if !value.is_object() {
-                value = json!({"data":value});
-            }
-            value["ok"] = json!(true);
-            value["results"] = json!(reports
-                .iter()
-                .flat_map(|v| v["results"].as_array().into_iter().flatten().cloned())
-                .collect::<Vec<_>>());
-            value["retryTargets"] = json!([]);
-        }
+        let value = Envelope::output(serde_json::to_value(value)?, &self.outcomes.borrow())?;
         self.output_value.replace(Some(value));
         Ok(())
     }
@@ -74,30 +61,18 @@ impl ContextOptions {
         &self,
         operation: &str,
         resource: &str,
-        mut action: impl FnMut(TargetName) -> anyhow::Result<T>,
+        action: impl FnMut(TargetName) -> anyhow::Result<T>,
     ) -> anyhow::Result<Vec<Value>> {
-        let mut report = OperationReport::new(operation, resource);
-        let mut values = Vec::new();
-        for &target in &self.targets {
-            let result = action(target).and_then(|value| Ok(serde_json::to_value(value)?));
-            if let Ok(value) = &result {
-                values.push(value.clone());
-            }
-            report.push(target, result);
-        }
-        self.outcomes.borrow_mut().push(report.finish()?);
+        let (report, values) = collect_targets(operation, resource, &self.targets, action)?;
+        self.outcomes.borrow_mut().push(report);
         Ok(values)
     }
     pub fn completed_targets(&self, operation: &str, resource: &str) -> anyhow::Result<()> {
-        let mut report = OperationReport::new(operation, resource);
-        for &target in &self.targets {
-            report.push(target, Ok(json!({"completed":true})));
-        }
-        self.outcomes.borrow_mut().push(report.finish()?);
+        self.for_targets(operation, resource, |_| Ok(json!({"completed":true})))?;
         Ok(())
     }
     pub fn done(&self, message: impl Into<String>) -> anyhow::Result<()> {
-        self.output(json!({"ok": true, "message": message.into()}))
+        self.output(Envelope::success(message))
     }
     pub fn tui(&self, tab: crate::tui::app::ActiveTab) -> anyhow::Result<()> {
         if self.json || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -276,23 +251,10 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
     match result {
         Ok(()) => ctx.flush(),
         Err(error) => {
-            let structured = error.downcast_ref::<OperationFailure>();
-            let mut report = structured
-                .map(|failure| failure.report.clone())
-                .or_else(|| ctx.output_value.take())
-                .unwrap_or_else(|| json!({}));
-            if !report.is_object() {
-                report = json!({"data":report});
-            }
-            report["ok"] = json!(false);
-            if structured.is_none() {
-                report["error"] =
-                    json!({"code":error_code(&error),"message":redact_text(&format!("{error:#}"))});
-            }
-            if !ctx.outcomes.borrow().is_empty() {
-                report["completedOperations"] = json!(*ctx.outcomes.borrow());
-            }
-            Err(OperationFailure { report }.into())
+            Err(
+                Envelope::error_response(&error, ctx.output_value.take(), ctx.outcomes.take())
+                    .into(),
+            )
         }
     }
 }

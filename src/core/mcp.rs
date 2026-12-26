@@ -417,29 +417,12 @@ pub fn mcp_update(
     if !found {
         bail!("MCP server not configured: {}", name.unwrap());
     }
-    let mut updated = Vec::new();
-    let mut results = Vec::new();
-    let mut retry_targets = std::collections::BTreeSet::new();
-    let mut retry_resources = std::collections::BTreeSet::new();
+    let mut updates = crate::core::operations::McpUpdates::default();
     for (target, path, key, observed, recipe, name) in candidates {
-        match crate::adapters::replace_mcp_recipe(target, &path, &key, &observed, &recipe) {
-            Ok(()) => {
-                updated.push(format!("Updated {target}: {name}"));
-                results
-                    .push(serde_json::json!({"target":target,"resource":name,"status":"success"}));
-            }
-            Err(error) => {
-                retry_targets.insert(target.to_string());
-                retry_resources.insert(name.clone());
-                results.push(serde_json::json!({"target":target,"resource":name,"status":"failed","error":{"code":crate::core::operations::error_code(&error),"message":crate::core::redact::redact_text(&format!("{error:#}"))}}));
-            }
-        }
+        let result = crate::adapters::replace_mcp_recipe(target, &path, &key, &observed, &recipe);
+        updates.push(target, &name, result);
     }
-    if !retry_targets.is_empty() {
-        return Err(crate::core::operations::OperationFailure{report:serde_json::json!({"ok":false,"operation":"mcp.update","results":results,"updated":updated,"retryTargets":retry_targets,"retryResources":retry_resources,"error":{"code":"operation_failed","message":"One or more MCP updates failed; successful updates were retained"}})}.into());
-    }
-
-    Ok(updated)
+    updates.finish()
 }
 
 pub fn mcp_adopt(

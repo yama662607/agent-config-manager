@@ -1,8 +1,18 @@
-#![allow(dead_code)]
+pub mod environment;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+const PROVIDER_OVERRIDES: [&str; 7] = [
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "ACM_CLAUDE_BIN",
+    "ACM_CODEX_BIN",
+    "ACM_GROK_BIN",
+    "ACM_ANTIGRAVITY_BIN",
+    "ACM_DEEPSEEK_BIN",
+];
 
 pub struct Fixture {
     pub temp: tempfile::TempDir,
@@ -10,6 +20,12 @@ pub struct Fixture {
     pub catalog: PathBuf,
     pub project: PathBuf,
 }
+impl Default for Fixture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Fixture {
     pub fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
@@ -31,9 +47,10 @@ impl Fixture {
         cmd.current_dir(&self.project)
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
-            .env("ACM_CATALOG_DIR", &self.catalog)
-            .env_remove("CLAUDE_CONFIG_DIR")
-            .env_remove("CODEX_HOME");
+            .env("ACM_CATALOG_DIR", &self.catalog);
+        for key in PROVIDER_OVERRIDES {
+            cmd.env_remove(key);
+        }
         cmd
     }
     pub fn run(&self, args: &[&str]) -> Output {

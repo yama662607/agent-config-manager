@@ -24,7 +24,7 @@ Do not commit or push directly to `main`. Use a `feature/`, `fix/`, `docs/`, or 
 Use the project [verify skill](.agents/skills/verify/SKILL.md) to select regressions and check user-visible behavior. Keep repeatable commands in `scripts/`. Improve the tests, scripts and skill when a defect escapes verification.
 
 - Format with `scripts/dev.sh fmt`. Run the CLI with `scripts/dev.sh run --help`.
-- Run `scripts/verify.sh test --test <target> <filter>` for focused tests and `scripts/verify.sh check` for source checks after changes.
+- Run `scripts/verify.sh case <target> <exact-name>` for a single regression and `scripts/verify.sh check` for source checks after changes.
 - Run `scripts/verify.sh` before committing and opening a PR. CI runs the same command, including host packaging and launcher smoke tests.
 
 Never test mutations against developer provider settings. Use fixture HOME/USERPROFILE and ACM_CATALOG_DIR values on child commands. Fake provider executables exercise CLI delegation; Python is used only by these test fixtures.

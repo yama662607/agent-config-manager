@@ -270,6 +270,7 @@ Bash、安定版 Rust と rustfmt・Clippy、テスト用の Python 3、配布�
 ```sh
 scripts/dev.sh run --help
 scripts/dev.sh fmt
+scripts/verify.sh case environment_test fixture_restores_environment_after_unwinding
 scripts/verify.sh test --test migration_test invalid_skill_metadata
 scripts/verify.sh check     # 整形・Clippy・Rust テスト・配布構成・公開前検査
 scripts/verify.sh smoke     # ビルド・パッケージ作成・展開・ランチャーの実行

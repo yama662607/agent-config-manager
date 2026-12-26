@@ -4,14 +4,15 @@ use agent_config_manager::types::TargetName;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{backend::TestBackend, Terminal};
 use std::fs;
+pub mod common;
+use common::Fixture;
 
 #[test]
 fn profile_checkboxes_operate_on_the_selected_home() {
-    let temp = tempfile::tempdir().unwrap();
-    let home = temp.path().join("home");
-    let catalog = temp.path().join("catalog");
+    let fixture = Fixture::new();
+    let _environment = fixture.isolate();
+    let home = fixture.home.clone();
     fs::create_dir_all(home.join(".acm")).unwrap();
-    fs::create_dir_all(&catalog).unwrap();
     fs::write(
         home.join(".acm/config.toml"),
         r#"
@@ -25,11 +26,6 @@ home_dir = "~/.claude-personal"
 "#,
     )
     .unwrap();
-    std::env::set_var("HOME", &home);
-    std::env::set_var("USERPROFILE", &home);
-    std::env::set_var("ACM_CATALOG_DIR", &catalog);
-    std::env::remove_var("CLAUDE_CONFIG_DIR");
-    std::env::remove_var("CODEX_HOME");
     add_skill(
         "fixture",
         "---\nname: fixture\ndescription: Fixture for profile testing.\n---\n# Fixture\n",

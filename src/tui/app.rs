@@ -222,7 +222,7 @@ impl App {
             }
         }
         if !errors.is_empty() {
-            self.status_message = Some(crate::core::operations::redact_text(&format!(
+            self.status_message = Some(crate::core::redact::redact_text(&format!(
                 "Error: {}",
                 errors.join("; ")
             )));
@@ -478,7 +478,7 @@ impl App {
             (Some(action), Some(refresh)) => Some(format!("{action}. Refresh: {refresh}")),
             (action, refresh) => action.or(refresh),
         }
-        .map(|message| crate::core::operations::redact_text(&message));
+        .map(|message| crate::core::redact::redact_text(&message));
     }
 
     fn apply_changes(&mut self, targets: &[TargetName]) {
@@ -680,7 +680,7 @@ impl App {
                 self.pending_mcp_editor = Some(editor);
             }
             Err(error) => {
-                self.status_message = Some(crate::core::operations::redact_text(&format!(
+                self.status_message = Some(crate::core::redact::redact_text(&format!(
                     "Error opening MCP editor: {error:#}"
                 )))
             }

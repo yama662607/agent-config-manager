@@ -1,5 +1,6 @@
 use crate::adapters::recipe_from_native;
 use crate::catalog::metadata::update_skill_metadata;
+use crate::core::payload::payload_files;
 use crate::core::placement::{copy_dir_recursive, create_dir_link, replace_directory};
 use crate::paths::{
     expand_home, format_home_path, get_catalog_dir, get_catalog_plugin_dir,
@@ -17,7 +18,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use walkdir::WalkDir;
 
 pub const MANIFESTS: &[&str] = &[
     ".claude-plugin/plugin.json",
@@ -181,20 +181,8 @@ pub fn parse_plugin_dir<P: AsRef<Path>>(dir: P) -> anyhow::Result<ParsedPluginIn
 }
 
 pub fn digest_plugin(dir: &Path) -> anyhow::Result<String> {
-    let mut files = Vec::new();
-    for entry in WalkDir::new(dir)
-        .follow_links(true)
-        .into_iter()
-        .filter_entry(|e| e.file_name() != ".git")
-    {
-        let entry = entry?;
-        if entry.file_type().is_file() && entry.file_name() != ".DS_Store" {
-            files.push(entry.into_path());
-        }
-    }
-    files.sort();
     let mut hash = Sha256::new();
-    for file in files {
+    for file in payload_files(dir)? {
         hash.update(file.strip_prefix(dir)?.to_string_lossy().as_bytes());
         hash.update(b"\0");
         #[cfg(unix)]
@@ -1025,7 +1013,7 @@ pub fn plugin_update_options(
             if !output.status.success() {
                 bail!(
                     "Plugin update failed: {}",
-                    super::operations::redact_text(String::from_utf8_lossy(&output.stderr).trim())
+                    super::redact::redact_text(String::from_utf8_lossy(&output.stderr).trim())
                 );
             }
         }
@@ -1134,22 +1122,13 @@ pub fn plugin_repair(apply: bool) -> anyhow::Result<Value> {
             {
                 continue;
             }
-            for entry in WalkDir::new(&source)
-                .follow_links(true)
-                .into_iter()
-                .filter_entry(|e| e.file_name() != ".git")
-            {
-                let entry = entry?;
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let relative = entry.path().strip_prefix(&source)?;
-                let to = destination.join(relative);
+            for file in payload_files(&source)? {
+                let to = destination.join(file.strip_prefix(&source)?);
                 if fs::symlink_metadata(&to).is_ok() {
                     continue;
                 }
                 if apply {
-                    atomic_write(&to, &fs::read(entry.path())?)?;
+                    atomic_write(&to, &fs::read(&file)?)?;
                 }
                 reports.push(json!({"plugin": id, "path": to, "applied": apply}));
             }

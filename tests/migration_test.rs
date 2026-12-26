@@ -272,3 +272,58 @@ fn publication_handles_scoped_recipes_and_rejects_reserved_history() {
         .contains("Invalid publication record"));
     assert!(destination.join(".git").is_dir());
 }
+
+fn codex_placement(f: &Fixture, id: &str) -> String {
+    let list = f.json(&["-t", "codex", "skill", "list"]);
+    let skills = list["skills"].as_array().unwrap();
+    let skill = skills.iter().find(|skill| skill["name"] == id).unwrap();
+    skill["placement"]["codex"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn finder_metadata_is_not_a_skill_change() {
+    let f = Fixture::new();
+    let source = f.skill("alpha");
+    let import = source.to_str().unwrap();
+    f.ok(&["-g", "skill", "import", import]);
+    f.ok(&["-t", "codex", "skill", "add", "alpha"]);
+    let copy = f.project.join(".codex/skills/alpha");
+    write(&copy.join("scripts/.DS_Store"), "finder");
+    write(&copy.join(".git/HEAD"), "ref: refs/heads/main");
+    assert_eq!(codex_placement(&f, "alpha"), "copy-current");
+    write(&source.join(".DS_Store"), "finder");
+    let preview = f.json(&["-g", "skill", "--dry-run", "import", import, "--force"]);
+    assert_eq!(
+        preview["targets"][0]["changes"],
+        serde_json::json!({"added": [], "modified": [], "removed": []})
+    );
+    write(&copy.join("SKILL.md"), "edited");
+    assert_eq!(codex_placement(&f, "alpha"), "copy-stale");
+
+    // A catalog directory that lost its SKILL.md is still what the copy came from.
+    fs::remove_file(f.catalog.join("skills/alpha/SKILL.md")).unwrap();
+    assert_eq!(codex_placement(&f, "alpha"), "copy-stale");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_names_a_skill_copy_that_cannot_be_read() {
+    let f = Fixture::new();
+    for id in ["alpha", "beta"] {
+        let source = f.skill(id);
+        f.ok(&["-g", "skill", "import", source.to_str().unwrap()]);
+        f.ok(&["-t", "codex", "skill", "add", id]);
+    }
+    let dangling = f.project.join(".codex/skills/alpha/dangling");
+    std::os::unix::fs::symlink("absent", dangling).unwrap();
+    assert_eq!(codex_placement(&f, "alpha"), "unlinked");
+    assert_eq!(codex_placement(&f, "beta"), "copy-current");
+    let output = f.run(&["-t", "codex", "doctor", "--json"]);
+    assert!(!output.status.success());
+    let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+    assert!(
+        text.contains("codex/alpha: cannot compare the copy with the catalog"),
+        "{text}"
+    );
+    assert!(!text.contains("codex/beta: cannot"), "{text}");
+}

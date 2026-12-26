@@ -157,6 +157,7 @@ fn discovery_and_repair_preserve_existing_payload() {
         "catalog/plugins/fixture-plugin/commands/command.md",
         "local edit",
     );
+    write(&source.join("skills/alpha/.DS_Store"), "finder");
     f.ok(&["plugin", "repair"]);
     assert!(!f
         .catalog
@@ -167,6 +168,10 @@ fn discovery_and_repair_preserve_existing_payload() {
         .catalog
         .join("plugins/fixture-plugin/skills/alpha/scripts/run.sh")
         .is_file());
+    assert!(!f
+        .catalog
+        .join("plugins/fixture-plugin/skills/alpha/.DS_Store")
+        .exists());
     assert_eq!(
         fs::read_to_string(f.catalog.join("plugins/fixture-plugin/commands/command.md")).unwrap(),
         "local edit"

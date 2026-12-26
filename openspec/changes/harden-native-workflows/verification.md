@@ -1,5 +1,7 @@
 # Verification record
 
+For a current checkout, run `scripts/verify.sh`. The command names below record the original run.
+
 Local validation: macOS arm64, 2026-09-05.
 
 - `just check`: passed, including formatting, all-target Clippy with warnings denied,

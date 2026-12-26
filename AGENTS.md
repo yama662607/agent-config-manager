@@ -13,7 +13,7 @@
 - `bin/acm.cjs`: dependency-free npm launcher. JavaScript under `scripts/` is packaging only.
 - `openspec/`: behavior specifications and change records.
 
-Use existing mise-managed runtimes and the project task runner. Keep secrets out of project files. Never read private SSH keys or `~/.config/mise/config.local.toml` without an explicit current-session request.
+Use existing mise-managed runtimes and repository scripts. Keep secrets out of project files. Never read private SSH keys or `~/.config/mise/config.local.toml` without an explicit current-session request.
 
 ## Git workflow
 
@@ -21,9 +21,11 @@ Do not commit or push directly to `main`. Use a `feature/`, `fix/`, `docs/`, or 
 
 ## Quality gate
 
-Run `just check` after code changes and before committing. It checks Rust formatting, Clippy with warnings denied, all Rust tests, and package structure. Use `just fix` for formatting. Targeted commands include `just test`, `just test-unit`, and `just test-integration`; they accept Cargo test arguments.
+Use the project [verify skill](.agents/skills/verify/SKILL.md) to select regressions and check user-visible behavior. Keep repeatable commands in `scripts/`. Improve the tests, scripts and skill when a defect escapes verification.
 
-Use `just build` for the release binary, `just dev --help` for the CLI, and `just test-smoke` after distribution changes. The smoke test packs, extracts, and executes the npm package without installing it globally. `npm run check` and `npm test` remain aliases for Rust checks.
+- Format with `scripts/dev.sh fmt`. Run the CLI with `scripts/dev.sh run --help`.
+- Run `scripts/verify.sh case <target> <exact-name>` for a single regression and `scripts/verify.sh check` for source checks after changes.
+- Run `scripts/verify.sh` before committing and opening a PR. CI runs the same command, including host packaging and launcher smoke tests.
 
 Never test mutations against developer provider settings. Use fixture HOME/USERPROFILE and ACM_CATALOG_DIR values on child commands. Fake provider executables exercise CLI delegation; Python is used only by these test fixtures.
 

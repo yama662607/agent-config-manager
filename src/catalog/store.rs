@@ -14,16 +14,37 @@ pub struct SkillFrontmatter {
     pub license: Option<String>,
 }
 
-pub fn parse_skill_frontmatter(content: &str) -> SkillFrontmatter {
+/// The YAML block that opens a SKILL.md file.
+pub struct FrontmatterBlock {
+    pub yaml: String,
+    /// Both `---` delimiters are present without surrounding spaces, as providers require.
+    pub well_formed: bool,
+}
+
+/// Catalog reads accept loosely delimited blocks; validation also requires `well_formed`.
+pub fn split_frontmatter(content: &str) -> Option<FrontmatterBlock> {
     let mut lines = content.lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return SkillFrontmatter::default();
+    let open = lines.next().filter(|line| line.trim() == "---")?;
+    let mut yaml = Vec::new();
+    let mut close = None;
+    for line in lines {
+        if line.trim() == "---" {
+            close = Some(line);
+            break;
+        }
+        yaml.push(line);
     }
-    let yaml = lines
-        .take_while(|line| line.trim() != "---")
-        .collect::<Vec<_>>()
-        .join("\n");
-    let val = serde_yaml::from_str::<serde_yaml::Value>(&yaml).unwrap_or_default();
+    Some(FrontmatterBlock {
+        well_formed: open == "---" && close == Some("---") && !yaml.is_empty(),
+        yaml: yaml.join("\n"),
+    })
+}
+
+pub fn parse_skill_frontmatter(content: &str) -> SkillFrontmatter {
+    let Some(block) = split_frontmatter(content) else {
+        return SkillFrontmatter::default();
+    };
+    let val = serde_yaml::from_str::<serde_yaml::Value>(&block.yaml).unwrap_or_default();
     SkillFrontmatter {
         name: val
             .get("name")
@@ -42,6 +63,9 @@ pub fn parse_skill_frontmatter(content: &str) -> SkillFrontmatter {
     }
 }
 
+/// Formats read before `catalog.toml` existed, in order of precedence.
+const LEGACY_CATALOGS: [&str; 3] = ["catalog.json", "catalog.yaml", "catalog.yml"];
+
 fn raw_catalog() -> anyhow::Result<Value> {
     let path = get_catalog_path();
     let mut raw = if path.exists() {
@@ -49,19 +73,17 @@ fn raw_catalog() -> anyhow::Result<Value> {
             bail!("Catalog file too large");
         }
         read_value(&path)?
-    } else if get_catalog_dir().join("catalog.json").exists() {
-        read_value(&get_catalog_dir().join("catalog.json"))?
     } else {
-        let yaml_path = ["catalog.yaml", "catalog.yml"]
+        let legacy = LEGACY_CATALOGS
             .iter()
             .map(|name| get_catalog_dir().join(name))
-            .find(|p| p.exists());
-        if let Some(path) = yaml_path {
-            serde_json::to_value(serde_yaml::from_str::<serde_yaml::Value>(
+            .find(|path| path.exists());
+        match legacy {
+            Some(path) if path.extension().is_some_and(|e| e == "json") => read_value(&path)?,
+            Some(path) => serde_json::to_value(serde_yaml::from_str::<serde_yaml::Value>(
                 &fs::read_to_string(&path)?,
-            )?)?
-        } else {
-            json!({"version": CATALOG_VERSION, "mcps": {}})
+            )?)?,
+            None => json!({"version": CATALOG_VERSION, "mcps": {}}),
         }
     };
     let obj = raw.as_object_mut().context("Catalog must be an object")?;
@@ -112,17 +134,14 @@ fn persist_catalog(raw: &Value) -> anyhow::Result<()> {
             for (id, entry) in entries {
                 if let Some(added) = entry.get("addedAt").and_then(Value::as_str) {
                     update_skill_metadata(id, |meta| {
-                        meta.as_object_mut()
-                            .context("Skill metadata must be an object")?
-                            .entry("installedAt")
-                            .or_insert_with(|| json!(added));
+                        meta.installed_at.get_or_insert_with(|| added.to_owned());
                         Ok(())
                     })?;
                 }
             }
         }
     }
-    for legacy in ["catalog.json", "catalog.yaml", "catalog.yml"] {
+    for legacy in LEGACY_CATALOGS {
         let path = get_catalog_dir().join(legacy);
         let backup = get_catalog_dir().join(format!("{legacy}.bak"));
         if path.exists() && !backup.exists() {
@@ -142,15 +161,14 @@ pub fn mutate_catalog<T>(
     Ok(result)
 }
 
-pub fn init_catalog() -> anyhow::Result<()> {
-    mutate_catalog(|_| Ok(()))
+/// A read never initializes, rewrites, or silently repairs a catalog.
+fn definitions(raw: &Value) -> anyhow::Result<CatalogFile> {
+    serde::Deserialize::deserialize(raw).context("Invalid catalog entry")
 }
 
-/// A read never initializes, rewrites, or silently repairs a catalog.
 pub fn load_catalog() -> anyhow::Result<CatalogFile> {
     let raw = raw_catalog()?;
-    let mut catalog: CatalogFile =
-        serde_json::from_value(raw.clone()).context("Invalid catalog entry")?;
+    let mut catalog = definitions(&raw)?;
     let metadata = load_skills_metadata()?;
     let mut discovered = HashMap::new();
     let dir = get_catalog_skills_dir();
@@ -192,7 +210,7 @@ pub fn load_catalog() -> anyhow::Result<CatalogFile> {
                     description: frontmatter.description,
                     path: format!("skills/{id}"),
                     added_at,
-                    tags: meta.map(|m| m.tags.clone()).unwrap_or_default(),
+                    tags: meta.and_then(|m| m.tags.clone()).unwrap_or_default(),
                     license: frontmatter.license,
                 },
             );
@@ -202,31 +220,28 @@ pub fn load_catalog() -> anyhow::Result<CatalogFile> {
     Ok(catalog)
 }
 
-pub fn write_catalog_atomic(catalog: &CatalogFile) -> anyhow::Result<()> {
-    mutate_catalog(|raw| {
-        let current = object_at(raw, "mcps")?;
-        current.retain(|id, _| catalog.mcps.contains_key(id));
-        for (id, entry) in &catalog.mcps {
-            let fields = serde_json::to_value(entry)?;
-            let existing = current
-                .entry(id)
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .context("Invalid MCP entry")?;
-            existing.extend(fields.as_object().unwrap().clone());
-        }
-        Ok(())
-    })
+fn sorted_mcps(mcps: HashMap<String, McpCatalogEntry>) -> Vec<McpCatalogEntry> {
+    let mut entries: Vec<_> = mcps.into_values().collect();
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    entries
+}
+
+fn mcp_definitions() -> anyhow::Result<HashMap<String, McpCatalogEntry>> {
+    let catalog = definitions(&raw_catalog()?)?;
+    // persist_catalog migrates legacy timestamps. Detect malformed metadata
+    // before a provider write, without traversing the skill payloads.
+    if !catalog.skills.is_empty() {
+        load_skills_metadata()?;
+    }
+    Ok(catalog.mcps)
 }
 
 pub fn list_mcps() -> anyhow::Result<Vec<McpCatalogEntry>> {
-    let mut entries: Vec<_> = load_catalog()?.mcps.into_values().collect();
-    entries.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(entries)
+    Ok(sorted_mcps(mcp_definitions()?))
 }
 
 pub fn get_mcp(id: &str) -> anyhow::Result<Option<McpCatalogEntry>> {
-    Ok(load_catalog()?.mcps.get(id).cloned())
+    Ok(mcp_definitions()?.remove(id))
 }
 
 pub fn add_mcp(entry: McpCatalogEntry) -> anyhow::Result<()> {
@@ -246,10 +261,19 @@ pub fn remove_mcp(id: &str) -> anyhow::Result<bool> {
     mutate_catalog(|raw| Ok(object_at(raw, "mcps")?.remove(id).is_some()))
 }
 
-pub fn list_skills() -> anyhow::Result<Vec<SkillCatalogEntry>> {
-    let mut entries: Vec<_> = load_catalog()?.skills.into_values().collect();
+fn sorted_skills(skills: HashMap<String, SkillCatalogEntry>) -> Vec<SkillCatalogEntry> {
+    let mut entries: Vec<_> = skills.into_values().collect();
     entries.sort_by(|a, b| a.id.cmp(&b.id));
-    Ok(entries)
+    entries
+}
+
+pub fn list_skills() -> anyhow::Result<Vec<SkillCatalogEntry>> {
+    Ok(sorted_skills(load_catalog()?.skills))
+}
+
+pub(crate) fn catalog_lists() -> anyhow::Result<(Vec<McpCatalogEntry>, Vec<SkillCatalogEntry>)> {
+    let catalog = load_catalog()?;
+    Ok((sorted_mcps(catalog.mcps), sorted_skills(catalog.skills)))
 }
 
 pub fn get_skill(id: &str) -> anyhow::Result<Option<SkillCatalogEntry>> {
@@ -275,10 +299,8 @@ pub fn add_skill(id: &str, content: &str) -> anyhow::Result<SkillCatalogEntry> {
         content.as_bytes(),
     )?;
     update_skill_metadata(id, |meta| {
-        meta.as_object_mut()
-            .context("Invalid skill metadata")?
-            .entry("installedAt")
-            .or_insert_with(|| json!(chrono::Utc::now().to_rfc3339()));
+        meta.installed_at
+            .get_or_insert_with(|| chrono::Utc::now().to_rfc3339());
         Ok(())
     })?;
     get_skill(id)?.context("Skill was not registered")
@@ -298,5 +320,36 @@ pub fn remove_skill(id: &str) -> anyhow::Result<bool> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontmatter_reads_are_lenient_but_report_malformed_delimiters() {
+        for (content, yaml, well_formed) in [
+            ("---\nname: a\n---\nbody", "name: a", true),
+            ("---\r\nname: a\r\n---\r\nbody", "name: a", true),
+            ("---\nname: a\n---", "name: a", true),
+            ("--- \nname: a\n---\n", "name: a", false),
+            ("---\nname: a\n --- \n", "name: a", false),
+            ("---\nname: a\n", "name: a", false),
+            ("---\n---\n", "", false),
+        ] {
+            let block = split_frontmatter(content).unwrap();
+            assert_eq!(
+                (block.yaml.as_str(), block.well_formed),
+                (yaml, well_formed),
+                "{content:?}"
+            );
+            assert_eq!(
+                parse_skill_frontmatter(content).name,
+                if yaml.is_empty() { "" } else { "a" }
+            );
+        }
+        assert!(split_frontmatter("# Guide\n---\n").is_none());
+        assert!(split_frontmatter("").is_none());
     }
 }

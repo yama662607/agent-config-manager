@@ -1,15 +1,16 @@
-use crate::adapters::{
-    add_mcp_to_config, get_mcp_servers, infer_package, remove_mcp_from_config, sanitize_server_key,
-    set_mcp_enabled, validate_recipe,
-};
+pub(crate) mod mutation;
+use crate::adapters::{get_mcp_servers, infer_package, sanitize_server_key, validate_recipe};
 use crate::catalog::store::{add_mcp, get_mcp, list_mcps};
+use crate::error::ErrorCode;
 use crate::paths::{get_agent_mcp_config_path, warn_unsupported_scope};
 use crate::types::{
-    McpCatalogEntry, McpRecipe, McpStatus, McpWorkspaceStatus, TargetName, TransportType,
+    McpCatalogEntry, McpRecipe, McpState, McpStatus, McpWorkspaceStatus, ResourceSource,
+    TargetName, TransportType,
 };
 use anyhow::{bail, Context};
+use mutation::Mutation;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn match_entry<'a>(
     entries: &'a [McpCatalogEntry],
@@ -102,7 +103,7 @@ pub fn resolve_native_server<'a>(
                 || owner.is_some_and(|entry| entry.id != id)
                 || ambiguous
             {
-                bail!("MCP identity conflict: {id} would modify unrelated server {}; use its exact native key only when intended",found.0);
+                bail!(ErrorCode::Conflict.says(format!("MCP identity conflict: {id} would modify unrelated server {}; use its exact native key only when intended",found.0)));
             }
         }
         return Ok(Some(found));
@@ -124,22 +125,37 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
     targets: &[TargetName],
 ) -> anyhow::Result<McpWorkspaceStatus> {
     let root = project_root.as_ref();
-    let catalog = list_mcps()?;
+    let native = native_servers(root, targets, &list_mcps()?)?;
+    let inventory = super::plugin::Inventory::read()?;
+    Ok(with_plugins(
+        root,
+        targets,
+        native,
+        &inventory,
+        &inventory.status(root, targets),
+    ))
+}
+
+pub(super) fn native_servers(
+    root: &Path,
+    targets: &[TargetName],
+    catalog: &[McpCatalogEntry],
+) -> anyhow::Result<HashMap<String, McpStatus>> {
     let mut server_map: HashMap<String, McpStatus> = HashMap::new();
     for &target in targets {
         for (name, info) in get_mcp_servers(target, get_agent_mcp_config_path(root, target))? {
             let recipe = info.recipe.unwrap_or_default();
-            let found = match_entry(&catalog, &name, &recipe);
+            let found = match_entry(catalog, &name, &recipe);
             let state = if !info.enabled {
-                "disabled"
+                McpState::Disabled
             } else if let Some(entry) = found {
                 if recipes_match(&entry.recipe, &recipe) {
-                    "synced"
+                    McpState::Synced
                 } else {
-                    "differs"
+                    McpState::Differs
                 }
             } else {
-                "inline"
+                McpState::Inline
             };
             let name = found.map(|entry| entry.id.clone()).unwrap_or(name);
             let entry = server_map.entry(name.clone()).or_insert_with(|| McpStatus {
@@ -147,7 +163,11 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
                 enabled: false,
                 targets: Vec::new(),
                 recipe: recipe.clone(),
-                source: if found.is_some() { "catalog" } else { "inline" }.into(),
+                source: if found.is_some() {
+                    ResourceSource::Catalog
+                } else {
+                    ResourceSource::Inline
+                },
                 catalog: found.map(|entry| entry.recipe.clone()),
                 state: HashMap::new(),
                 deployed: HashMap::new(),
@@ -155,24 +175,30 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
             });
             entry.enabled |= info.enabled;
             entry.targets.push(target);
-            entry.state.insert(target, state.into());
+            entry.state.insert(target, state);
             entry.deployed.insert(target, recipe);
         }
     }
-    for plugin in crate::core::plugin::get_plugin_workspace_status(root, targets)?.plugins {
-        let source = crate::paths::get_catalog_plugin_dir(&plugin.id);
-        if !source.is_dir() {
-            continue;
-        }
-        let info = crate::core::plugin::parse_plugin_dir(source)?;
-        for (name, recipe) in info.mcp_servers {
-            if let Some(server) = server_map.get_mut(&name) {
-                if server.source == "inline" && recipes_match(&server.recipe, &recipe) {
-                    server.source = "plugin".into();
+    Ok(server_map)
+}
+
+pub(super) fn with_plugins(
+    root: &Path,
+    targets: &[TargetName],
+    mut server_map: HashMap<String, McpStatus>,
+    inventory: &super::plugin::Inventory,
+    plugins: &crate::types::PluginWorkspaceStatus,
+) -> McpWorkspaceStatus {
+    for (plugin, servers) in inventory.servers(plugins) {
+        for (name, recipe) in servers {
+            if let Some(server) = server_map.get_mut(name) {
+                if server.source == ResourceSource::Inline && recipes_match(&server.recipe, recipe)
+                {
+                    server.source = ResourceSource::Plugin;
                     server.plugin = Some(plugin.id.clone());
                     for state in server.state.values_mut() {
-                        if state == "inline" {
-                            *state = "plugin".into();
+                        if *state == McpState::Inline {
+                            *state = McpState::Plugin;
                         }
                     }
                 }
@@ -185,13 +211,13 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
                         enabled: true,
                         targets: plugin.targets.clone(),
                         recipe: recipe.clone(),
-                        source: "plugin".into(),
+                        source: ResourceSource::Plugin,
                         catalog: None,
                         plugin: Some(plugin.id.clone()),
                         state: plugin
                             .targets
                             .iter()
-                            .map(|target| (*target, "plugin".into()))
+                            .map(|target| (*target, McpState::Plugin))
                             .collect(),
                         deployed: plugin
                             .targets
@@ -206,19 +232,16 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
     let mut servers: Vec<_> = server_map.into_values().collect();
     for server in &mut servers {
         for &target in targets {
-            server
-                .state
-                .entry(target)
-                .or_insert_with(|| "missing".into());
+            server.state.entry(target).or_insert(McpState::Missing);
         }
     }
     servers.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(McpWorkspaceStatus {
+    McpWorkspaceStatus {
         project_root: root.display().to_string(),
         total_count: servers.len(),
         enabled_count: servers.iter().filter(|s| s.enabled).count(),
         servers,
-    })
+    }
 }
 
 pub fn package_recipe(id: &str) -> McpRecipe {
@@ -273,9 +296,28 @@ pub fn mcp_add<P: AsRef<Path>>(
         get_mcp_servers(target, get_agent_mcp_config_path(root, target))?;
     }
     for &target in targets {
-        add_mcp_to_config(target, get_agent_mcp_config_path(root, target), id, &recipe)?;
+        Mutation::Add(&recipe).apply(target, &get_agent_mcp_config_path(root, target), id)?;
     }
     Ok(())
+}
+
+/// The native MCP file of a target and the key and definition that `name` refers to in it.
+struct NativeServer {
+    path: PathBuf,
+    found: Option<(String, crate::adapters::ServerInfo)>,
+}
+
+fn find_native_server(
+    root: &Path,
+    target: TargetName,
+    catalog: &[McpCatalogEntry],
+    name: &str,
+) -> anyhow::Result<NativeServer> {
+    let path = get_agent_mcp_config_path(root, target);
+    let servers = get_mcp_servers(target, &path)?;
+    let found = resolve_native_server(&servers, catalog, name)?
+        .map(|(key, server)| (key.clone(), server.clone()));
+    Ok(NativeServer { path, found })
 }
 
 pub fn mcp_remove<P: AsRef<Path>>(
@@ -285,14 +327,72 @@ pub fn mcp_remove<P: AsRef<Path>>(
 ) -> anyhow::Result<()> {
     let catalog = list_mcps()?;
     for &target in targets {
-        let path = get_agent_mcp_config_path(root.as_ref(), target);
-        let servers = get_mcp_servers(target, &path)?;
-        let Some((key, _)) = resolve_native_server(&servers, &catalog, name)? else {
-            continue;
-        };
-        remove_mcp_from_config(target, path, key)?;
+        let native = find_native_server(root.as_ref(), target, &catalog, name)?;
+        if let Some((key, _)) = native.found {
+            Mutation::Remove.apply(target, &native.path, &key)?;
+        }
     }
     Ok(())
+}
+
+pub(crate) fn parse_edited_recipe(data: &[u8]) -> anyhow::Result<McpRecipe> {
+    let value: serde_json::Value = serde_json::from_slice(data)
+        .context("Edited MCP recipe must be valid JSON; provider settings were not changed")?;
+    for field in value
+        .as_object()
+        .context("MCP recipe must be a JSON object")?
+        .keys()
+    {
+        if !["command", "args", "url", "cwd", "env", "transport"].contains(&field.as_str()) {
+            bail!("Unknown MCP recipe field: {field}; provider settings were not changed");
+        }
+    }
+    let recipe: McpRecipe = serde_json::from_value(value)
+        .context("Invalid MCP recipe; provider settings were not changed")?;
+    crate::adapters::validate_recipe(&recipe)?;
+    Ok(recipe)
+}
+
+pub(crate) fn mcp_native_identity(
+    root: &Path,
+    mcp: &McpStatus,
+    target: TargetName,
+) -> anyhow::Result<(String, crate::adapters::ServerInfo)> {
+    let entries = crate::catalog::store::list_mcps()?;
+    let servers = get_mcp_servers(target, get_agent_mcp_config_path(root, target))?;
+    let mut matches = servers.into_iter().filter(|(name, info)| {
+        let canonical = info
+            .recipe
+            .as_ref()
+            .and_then(|recipe| match_entry(&entries, name, recipe))
+            .map(|entry| entry.id.as_str())
+            .unwrap_or(name.as_str());
+        canonical == mcp.name
+    });
+    let selected = matches
+        .next()
+        .context("MCP definition no longer exists on this target; refresh and try again")?;
+    if matches.next().is_some() {
+        bail!("Multiple native MCP definitions match this item; resolve the ambiguity using the CLI first");
+    }
+    Ok(selected)
+}
+
+/// Use the same saved or catalog definition as CLI enable. Never copy
+/// another target's local recipe into a missing target.
+pub(crate) fn toggle_mcp(root: &Path, mcp: &McpStatus, target: TargetName) -> anyhow::Result<bool> {
+    let state = mcp.state.get(&target).copied().unwrap_or(McpState::Missing);
+    if state == McpState::Missing {
+        enable(root, &mcp.name, &[target], Lookup::Selected)?;
+    } else {
+        let (key, _) = mcp_native_identity(root, mcp, target)?;
+        if state.is_active() {
+            mcp_disable(root, &key, &[target])?;
+        } else {
+            mcp_enable(root, &key, &[target])?;
+        }
+    }
+    Ok(!state.is_active())
 }
 
 pub fn mcp_enable<P: AsRef<Path>>(
@@ -300,20 +400,38 @@ pub fn mcp_enable<P: AsRef<Path>>(
     name: &str,
     targets: &[TargetName],
 ) -> anyhow::Result<()> {
+    enable(root.as_ref(), name, targets, Lookup::Cli)
+}
+
+enum Lookup {
+    // Keep CLI alias resolution. A selected row already has a canonical ID
+    // and must never pick a different package with the same short name.
+    Cli,
+    Selected,
+}
+
+fn enable(root: &Path, name: &str, targets: &[TargetName], lookup: Lookup) -> anyhow::Result<()> {
     let entries = list_mcps()?;
     let mut changed = false;
     for &target in targets {
-        let path = get_agent_mcp_config_path(root.as_ref(), target);
-        let servers = get_mcp_servers(target, &path)?;
-        let key = resolve_native_server(&servers, &entries, name)?.map(|(key, _)| key);
-        if let Some(key) = key {
-            set_mcp_enabled(target, &path, key, true)?;
-            changed = true;
-        } else if let Some(entry) = entries
-            .iter()
-            .find(|e| e.id == name || sanitize_server_key(&e.id) == name)
-        {
-            add_mcp_to_config(target, &path, name, &entry.recipe)?;
+        let native = find_native_server(root, target, &entries, name)?;
+        let (key, server) = native
+            .found
+            .as_ref()
+            .map_or((name, None), |(key, info)| (key.as_str(), Some(info)));
+        let fallback = if server.is_some() {
+            None
+        } else {
+            entries
+                .iter()
+                .find(|e| {
+                    e.id == name
+                        || (matches!(lookup, Lookup::Cli) && sanitize_server_key(&e.id) == name)
+                })
+                .map(|e| &e.recipe)
+        };
+        if let Some(change) = Mutation::enable(server, fallback) {
+            change.apply(target, &native.path, key)?;
             changed = true;
         }
     }
@@ -331,11 +449,9 @@ pub fn mcp_disable<P: AsRef<Path>>(
     let entries = list_mcps()?;
     let mut found = false;
     for &target in targets {
-        let path = get_agent_mcp_config_path(root.as_ref(), target);
-        let servers = get_mcp_servers(target, &path)?;
-        let key = resolve_native_server(&servers, &entries, name)?.map(|(key, _)| key);
-        if let Some(key) = key {
-            set_mcp_enabled(target, &path, key, false)?;
+        let native = find_native_server(root.as_ref(), target, &entries, name)?;
+        if let Some((key, server)) = native.found {
+            Mutation::Toggle(&server, false).apply(target, &native.path, &key)?;
             found = true;
         }
     }
@@ -355,7 +471,7 @@ pub fn mcp_update(
     let mut candidates = Vec::new();
     let mut found = name.is_none();
     for server in status.servers {
-        if server.source == "plugin" {
+        if server.source == ResourceSource::Plugin {
             continue;
         }
         let entry = match_entry(&entries, &server.name, &server.recipe);
@@ -378,18 +494,19 @@ pub fn mcp_update(
                 .get(&target)
                 .is_some_and(|recipe| !recipes_match(recipe, &entry.recipe))
             {
-                let path = get_agent_mcp_config_path(root, target);
-                let native = get_mcp_servers(target, &path)?;
-                let (key, observed) = resolve_native_server(&native, &entries, &server.name)?
-                    .context("MCP changed during update")?;
+                let native = find_native_server(root, target, &entries, &server.name)?;
+                let (key, observed) = native.found.context("MCP changed during update")?;
                 if observed.recipe.as_ref() != server.deployed.get(&target) {
-                    bail!("MCP conflict: {} changed during update", server.name);
+                    bail!(ErrorCode::Conflict.says(format!(
+                        "MCP conflict: {} changed during update",
+                        server.name
+                    )));
                 }
                 candidates.push((
                     target,
-                    path,
-                    key.clone(),
-                    observed.clone(),
+                    native.path,
+                    key,
+                    observed,
                     entry.recipe.clone(),
                     server.name.clone(),
                 ));
@@ -399,29 +516,12 @@ pub fn mcp_update(
     if !found {
         bail!("MCP server not configured: {}", name.unwrap());
     }
-    let mut updated = Vec::new();
-    let mut results = Vec::new();
-    let mut retry_targets = std::collections::BTreeSet::new();
-    let mut retry_resources = std::collections::BTreeSet::new();
+    let mut updates = crate::core::operations::McpUpdates::default();
     for (target, path, key, observed, recipe, name) in candidates {
-        match crate::adapters::replace_mcp_recipe(target, &path, &key, &observed, &recipe) {
-            Ok(()) => {
-                updated.push(format!("Updated {target}: {name}"));
-                results
-                    .push(serde_json::json!({"target":target,"resource":name,"status":"success"}));
-            }
-            Err(error) => {
-                retry_targets.insert(target.to_string());
-                retry_resources.insert(name.clone());
-                results.push(serde_json::json!({"target":target,"resource":name,"status":"failed","error":{"code":crate::core::operations::error_code(&error),"message":crate::core::operations::redact_text(&format!("{error:#}"))}}));
-            }
-        }
+        let result = Mutation::Replace(&observed, &recipe).apply(target, &path, &key);
+        updates.push(target, &name, result);
     }
-    if !retry_targets.is_empty() {
-        return Err(crate::core::operations::OperationFailure{report:serde_json::json!({"ok":false,"operation":"mcp.update","results":results,"updated":updated,"retryTargets":retry_targets,"retryResources":retry_resources,"error":{"code":"operation_failed","message":"One or more MCP updates failed; successful updates were retained"}})}.into());
-    }
-
-    Ok(updated)
+    updates.finish()
 }
 
 pub fn mcp_adopt(
@@ -455,7 +555,7 @@ pub fn mcp_adopt(
 pub fn local_recipe(source: &Path) -> anyhow::Result<McpRecipe> {
     let dir = source
         .canonicalize()
-        .context("Local MCP source directory not found")?;
+        .context(ErrorCode::NotFound.says("Local MCP source directory not found"))?;
     let python = dir.join("pyproject.toml");
     if python.is_file() {
         let raw: toml::Value = toml::from_str(&std::fs::read_to_string(python)?)?;
@@ -510,4 +610,117 @@ pub fn local_recipe(source: &Path) -> anyhow::Result<McpRecipe> {
         "No pyproject.toml or package.json in {}; use --command and --args",
         dir.display()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::ServerInfo;
+
+    fn entry(id: &str, recipe: McpRecipe) -> McpCatalogEntry {
+        McpCatalogEntry {
+            id: id.into(),
+            display_name: id.into(),
+            description: String::new(),
+            recipe,
+            added_at: String::new(),
+            tags: Vec::new(),
+        }
+    }
+    fn command(name: &str) -> McpRecipe {
+        McpRecipe {
+            command: Some(name.into()),
+            ..Default::default()
+        }
+    }
+    fn servers(items: &[(&str, McpRecipe)]) -> HashMap<String, ServerInfo> {
+        items
+            .iter()
+            .map(|(key, recipe)| {
+                (
+                    key.to_string(),
+                    ServerInfo {
+                        enabled: true,
+                        recipe: Some(recipe.clone()),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn catalog_entries_match_by_id_then_package_then_unique_recipe() {
+        let id = |entries: &[McpCatalogEntry], name: &str, recipe: &McpRecipe| {
+            match_entry(entries, name, recipe).map(|entry| entry.id.clone())
+        };
+        let entries = [
+            entry("one", package_recipe("pkg-one")),
+            entry("two", command("two-bin")),
+        ];
+        assert_eq!(
+            id(&entries, "two", &package_recipe("pkg-one")).unwrap(),
+            "two"
+        );
+        assert_eq!(
+            id(&entries, "other", &package_recipe("pkg-one")).unwrap(),
+            "one"
+        );
+        assert_eq!(id(&entries, "other", &command("two-bin")).unwrap(), "two");
+        assert_eq!(id(&entries, "other", &command("unknown")), None);
+
+        let duplicates = [entry("a", command("same")), entry("b", command("same"))];
+        assert_eq!(id(&duplicates, "other", &command("same")), None);
+    }
+
+    #[test]
+    fn recipes_compare_with_implicit_transport_and_empty_collections() {
+        let explicit = McpRecipe {
+            args: Some(Vec::new()),
+            env: Some(HashMap::new()),
+            transport: Some(TransportType::Stdio),
+            ..command("echo")
+        };
+        assert!(recipes_match(&command("echo"), &explicit));
+        assert!(!recipes_match(&command("echo"), &command("cat")));
+    }
+
+    #[test]
+    fn native_servers_resolve_by_key_or_identity_and_reject_other_owners() {
+        let catalog = [entry(
+            "@scope/server-files",
+            package_recipe("@scope/server-files"),
+        )];
+        let key = |servers: &HashMap<String, ServerInfo>, id: &str| {
+            resolve_native_server(servers, &catalog, id)
+                .map(|found| found.map(|(key, _)| key.clone()))
+        };
+        let exact = servers(&[("custom", command("anything"))]);
+        assert_eq!(key(&exact, "custom").unwrap().unwrap(), "custom");
+        assert_eq!(key(&exact, "missing").unwrap(), None);
+
+        let owned = servers(&[("files", package_recipe("@scope/server-files"))]);
+        assert_eq!(
+            key(&owned, "@scope/server-files").unwrap().unwrap(),
+            "files"
+        );
+        let renamed = servers(&[("mine", package_recipe("@scope/server-files"))]);
+        assert_eq!(
+            key(&renamed, "@scope/server-files").unwrap().unwrap(),
+            "mine"
+        );
+
+        let foreign = servers(&[("files", package_recipe("@other/server-files"))]);
+        assert!(key(&foreign, "@scope/server-files")
+            .unwrap_err()
+            .to_string()
+            .contains("identity conflict"));
+        let twice = servers(&[
+            ("first", package_recipe("@scope/server-files")),
+            ("second", package_recipe("@scope/server-files")),
+        ]);
+        assert!(key(&twice, "@scope/server-files")
+            .unwrap_err()
+            .to_string()
+            .contains("Ambiguous"));
+    }
 }

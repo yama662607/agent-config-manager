@@ -1,6 +1,6 @@
 {
   "name": "@yama662607/agent-config-manager",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "Native Rust CLI and TUI for managing MCP servers, skills, and plugins across AI agents.",
   "type": "module",
   "publishConfig": {
@@ -22,9 +22,9 @@
   },
   "scripts": {
     "build": "node scripts/build-native.mjs",
-    "check": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings",
-    "test": "cargo test --locked",
-    "dev": "cargo run --bin acm --",
+    "check": "bash scripts/verify.sh check",
+    "test": "bash scripts/verify.sh test",
+    "dev": "bash scripts/dev.sh run",
     "prepare:native": "node scripts/prepare-native.mjs",
     "prepack": "node scripts/check-package.mjs",
     "test:smoke": "node scripts/package-smoke.mjs",

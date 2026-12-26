@@ -17,7 +17,7 @@ if (platform === `${process.platform}-${process.arch}`) {
   if (output.status !== 0 || output.stdout.trim() !== `acm ${pkg.version}`) throw new Error('Native binary version does not match package.json');
 }
 const contents = readFileSync(source);
-if (contents.includes(Buffer.from(homedir()))) throw new Error('Native binary includes the build home path; use just build or scripts/build-native.mjs');
+if (contents.includes(Buffer.from(homedir()))) throw new Error('Native binary includes the build home path; use scripts/dev.sh build');
 mkdirSync(directory, { recursive: true });
 copyFileSync(source, binary);
 chmodSync(binary, 0o755);

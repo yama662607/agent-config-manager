@@ -1,6 +1,5 @@
-pub use super::sanitize_server_key;
+use crate::error::ErrorCode;
 use crate::storage::atomic_write;
-use crate::types::{McpRecipe, TargetName};
 use anyhow::{bail, Context};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -26,22 +25,6 @@ pub fn get_mcp_servers<P: AsRef<Path>>(
         );
     }
     Ok(result)
-}
-
-pub fn add_mcp_to_config<P: AsRef<Path>>(
-    path: P,
-    name: &str,
-    recipe: &McpRecipe,
-) -> anyhow::Result<String> {
-    super::add_mcp_to_config(TargetName::DeepSeek, path, name, recipe)
-}
-
-pub fn remove_mcp_from_config<P: AsRef<Path>>(path: P, name: &str) -> anyhow::Result<()> {
-    super::remove_mcp_from_config(TargetName::DeepSeek, path, name)
-}
-
-pub fn set_mcp_enabled<P: AsRef<Path>>(path: P, name: &str, enabled: bool) -> anyhow::Result<()> {
-    super::set_mcp_enabled(TargetName::DeepSeek, path, name, enabled)
 }
 
 fn read_patch_list(path: &Path) -> anyhow::Result<Vec<serde_yaml::Value>> {
@@ -152,11 +135,14 @@ fn extract_mcp_entry(
 }
 
 pub fn raw_servers(path: &Path) -> anyhow::Result<Map<String, Value>> {
-    let patches = read_patch_list(path)?;
+    Ok(servers_from_patches(&read_patch_list(path)?))
+}
+
+fn servers_from_patches(patches: &[serde_yaml::Value]) -> Map<String, Value> {
     let mut servers = Map::new();
 
     let mut overrides_disabled: HashMap<String, bool> = HashMap::new();
-    for patch in &patches {
+    for patch in patches {
         if let Some(id) = patch.get("id").and_then(serde_yaml::Value::as_str) {
             if let Some(d) = patch.get("disabled").and_then(serde_yaml::Value::as_bool) {
                 overrides_disabled.insert(id.to_string(), d);
@@ -164,7 +150,7 @@ pub fn raw_servers(path: &Path) -> anyhow::Result<Map<String, Value>> {
         }
     }
 
-    for patch in &patches {
+    for patch in patches {
         if let Some(insert_seq) = patch.get("insert").and_then(serde_yaml::Value::as_sequence) {
             for entry in insert_seq {
                 extract_mcp_entry(entry, &overrides_disabled, &mut servers);
@@ -174,13 +160,48 @@ pub fn raw_servers(path: &Path) -> anyhow::Result<Map<String, Value>> {
         }
     }
 
-    Ok(servers)
+    servers
+}
+
+/// Replace the fields ACM manages and keep every other field of the entry and its config.
+fn merge_entry(previous: &serde_yaml::Value, managed: &serde_yaml::Mapping) -> serde_yaml::Value {
+    fn merge(
+        previous: Option<&serde_yaml::Value>,
+        managed: &serde_yaml::Mapping,
+        fields: &[&str],
+    ) -> serde_yaml::Mapping {
+        let mut merged = previous
+            .and_then(serde_yaml::Value::as_mapping)
+            .cloned()
+            .unwrap_or_default();
+        merged.retain(|key, _| {
+            managed.contains_key(key) || !key.as_str().is_some_and(|key| fields.contains(&key))
+        });
+        merged.extend(managed.clone());
+        merged
+    }
+    let mut entry = merge(Some(previous), managed, &["disabled"]);
+    if let Some(config) = managed
+        .get("config")
+        .and_then(serde_yaml::Value::as_mapping)
+    {
+        let config = merge(
+            previous.get("config"),
+            config,
+            &["enabled", "url", "headers", "command", "args", "env", "cwd"],
+        );
+        entry.insert("config".into(), config.into());
+    }
+    entry.into()
 }
 
 pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> {
     let mut patches = read_patch_list(path)?;
-    let expected_id = format!("mcp-{key}");
+    put_patch(&mut patches, key, server);
+    write_patch_list(path, &patches)
+}
 
+fn managed_entry(key: &str, expected_id: &str, server: &Value) -> serde_yaml::Mapping {
     let mut config_map = serde_yaml::Mapping::new();
     config_map.insert("serverName".into(), key.into());
 
@@ -217,29 +238,35 @@ pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> 
         }
     }
 
-    let mut new_entry = serde_yaml::Mapping::new();
-    new_entry.insert("id".into(), expected_id.clone().into());
-    new_entry.insert("name".into(), "@deepseek-ai/dsh-mcp-client".into());
+    let mut managed = serde_yaml::Mapping::new();
+    managed.insert("id".into(), expected_id.into());
+    managed.insert("name".into(), "@deepseek-ai/dsh-mcp-client".into());
     if !enabled {
-        new_entry.insert("disabled".into(), true.into());
+        managed.insert("disabled".into(), true.into());
     }
-    new_entry.insert("config".into(), config_map.into());
+    managed.insert("config".into(), config_map.into());
 
+    managed
+}
+
+fn put_patch(patches: &mut Vec<serde_yaml::Value>, key: &str, server: &Value) {
+    let expected_id = format!("mcp-{key}");
+    let managed = managed_entry(key, &expected_id, server);
     let mut updated = false;
-    for patch in &mut patches {
+    for patch in patches.iter_mut() {
         if let Some(seq) = patch
             .get_mut("insert")
             .and_then(serde_yaml::Value::as_sequence_mut)
         {
             for item in seq {
                 if is_matching_entry(item, &expected_id, key) {
-                    *item = serde_yaml::Value::Mapping(new_entry.clone());
+                    *item = merge_entry(item, &managed);
                     updated = true;
                     break;
                 }
             }
         } else if is_matching_entry(patch, &expected_id, key) {
-            *patch = serde_yaml::Value::Mapping(new_entry.clone());
+            *patch = merge_entry(patch, &managed);
             updated = true;
         }
         if updated {
@@ -249,13 +276,13 @@ pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> 
 
     if !updated {
         let mut inserted = false;
-        for patch in &mut patches {
+        for patch in patches.iter_mut() {
             if patch.get("id").is_none() {
                 if let Some(seq) = patch
                     .get_mut("insert")
                     .and_then(serde_yaml::Value::as_sequence_mut)
                 {
-                    seq.push(serde_yaml::Value::Mapping(new_entry.clone()));
+                    seq.push(serde_yaml::Value::Mapping(managed.clone()));
                     inserted = true;
                     break;
                 }
@@ -265,7 +292,7 @@ pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> 
             let mut insert_patch = serde_yaml::Mapping::new();
             insert_patch.insert(
                 "insert".into(),
-                serde_yaml::Value::Sequence(vec![serde_yaml::Value::Mapping(new_entry)]),
+                serde_yaml::Value::Sequence(vec![serde_yaml::Value::Mapping(managed)]),
             );
             patches.push(serde_yaml::Value::Mapping(insert_patch));
         }
@@ -276,8 +303,6 @@ pub fn put_server(path: &Path, key: &str, server: &Value) -> anyhow::Result<()> 
         p.get("id").and_then(serde_yaml::Value::as_str) != Some(&expected_id)
             || p.get("name").is_some()
     });
-
-    write_patch_list(path, &patches)
 }
 
 pub fn delete_server(path: &Path, key: &str) -> anyhow::Result<()> {
@@ -285,9 +310,14 @@ pub fn delete_server(path: &Path, key: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     let mut patches = read_patch_list(path)?;
+    delete_patch(&mut patches, key);
+    write_patch_list(path, &patches)
+}
+
+fn delete_patch(patches: &mut Vec<serde_yaml::Value>, key: &str) {
     let expected_id = format!("mcp-{key}");
 
-    for patch in &mut patches {
+    for patch in patches.iter_mut() {
         if let Some(seq) = patch
             .get_mut("insert")
             .and_then(serde_yaml::Value::as_sequence_mut)
@@ -310,8 +340,6 @@ pub fn delete_server(path: &Path, key: &str) -> anyhow::Result<()> {
         }
         true
     });
-
-    write_patch_list(path, &patches)
 }
 
 pub fn set_server_enabled(path: &Path, name: &str, enabled: bool) -> anyhow::Result<()> {
@@ -320,7 +348,51 @@ pub fn set_server_enabled(path: &Path, name: &str, enabled: bool) -> anyhow::Res
     let mut server = raw
         .get(&key)
         .cloned()
-        .with_context(|| format!("MCP server not found: {name}"))?;
+        .with_context(|| ErrorCode::NotFound.says(format!("MCP server not found: {name}")))?;
     server["enabled"] = json!(enabled);
     put_server(path, &key, &server)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn patch_edits_keep_other_entries_and_unknown_settings() {
+        let mut patches: Vec<serde_yaml::Value> = serde_yaml::from_str(
+            r#"
+- insert:
+  - id: mcp-x
+    name: "@deepseek-ai/dsh-mcp-client"
+    future: keep
+    config:
+      serverName: x
+      command: old
+      extra: keep
+  - id: other
+    name: unrelated
+"#,
+        )
+        .unwrap();
+        let other = patches[0]["insert"][1].clone();
+        put_patch(&mut patches, "x", &json!({"command":"new","enabled":false}));
+        let servers = servers_from_patches(&patches);
+        assert_eq!(servers["x"]["command"], "new");
+        assert_eq!(servers["x"]["enabled"], false);
+        assert_eq!(patches[0]["insert"][0]["future"], "keep");
+        assert_eq!(patches[0]["insert"][0]["config"]["extra"], "keep");
+        delete_patch(&mut patches, "x");
+        assert_eq!(patches[0]["insert"].as_sequence().unwrap(), &[other]);
+    }
+
+    #[test]
+    fn inserted_url_and_later_disable_override_are_read_together() {
+        let mut patches = Vec::new();
+        put_patch(&mut patches, "x", &json!({"url":"https://example.com"}));
+        patches.push(serde_yaml::from_str("id: mcp-x\ndisabled: true").unwrap());
+        let servers = servers_from_patches(&patches);
+        assert_eq!(servers["x"]["enabled"], false);
+        assert_eq!(servers["x"]["url"], "https://example.com");
+        delete_patch(&mut patches, "x");
+        assert!(patches.is_empty());
+    }
 }

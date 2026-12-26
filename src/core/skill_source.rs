@@ -1,8 +1,11 @@
-use crate::catalog::metadata::{load_skills_metadata, update_skill_metadata};
+use crate::catalog::metadata::{load_skills_metadata, update_skill_metadata, SkillMetadataEntry};
 use crate::catalog::store::{get_skill, parse_skill_frontmatter};
 use crate::core::placement::{copy_dir_recursive, replace_directory};
+use crate::core::process::{run_bounded, BoundedOutput, Limits};
+use crate::core::validate::validate_skill_name;
+use crate::error::ErrorCode;
 use crate::paths::{format_home_path, get_catalog_skill_dir};
-use crate::storage::{read_value, validate_id};
+use crate::storage::read_value;
 use anyhow::{bail, Context};
 use reqwest::blocking::Client;
 use reqwest::Url;
@@ -30,8 +33,19 @@ fn http_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn gh_api(args: &[&str]) -> anyhow::Result<BoundedOutput> {
+    let mut command = Command::new("gh");
+    command.arg("api").args(args);
+    let limits = Limits {
+        timeout: Duration::from_secs(120),
+        stdout: MAX_DOWNLOAD as usize + 1,
+        stderr: 262_144,
+    };
+    run_bounded(command, "gh", "gh", limits, || "Cannot execute gh".into())
+}
+
 fn github_json(endpoint: &str) -> anyhow::Result<Value> {
-    if let Ok(output) = Command::new("gh").args(["api", endpoint]).output() {
+    if let Ok(output) = gh_api(&[endpoint]) {
         if output.status.success() {
             return Ok(serde_json::from_slice(&output.stdout)?);
         }
@@ -56,15 +70,7 @@ fn github_file(source: &GitHubSource, sha: &str, file: &str) -> anyhow::Result<V
         .as_str()
         .strip_prefix("https://api.github.com/")
         .unwrap();
-    if let Ok(output) = Command::new("gh")
-        .args([
-            "api",
-            relative,
-            "-H",
-            "Accept: application/vnd.github.raw+json",
-        ])
-        .output()
-    {
+    if let Ok(output) = gh_api(&[relative, "-H", "Accept: application/vnd.github.raw+json"]) {
         if output.status.success() {
             if output.stdout.len() as u64 > MAX_DOWNLOAD {
                 bail!("Skill file exceeded 16 MiB");
@@ -161,22 +167,38 @@ pub fn search_skills(query: &str) -> anyhow::Result<Value> {
     Ok(result.get("skills").cloned().unwrap_or_else(|| json!([])))
 }
 
+pub(crate) fn import_directory(source: std::path::PathBuf) -> anyhow::Result<std::path::PathBuf> {
+    Ok(if source.is_file() {
+        source
+            .parent()
+            .context("Missing skill parent")?
+            .to_path_buf()
+    } else {
+        source
+    })
+}
+
+pub(crate) fn import_id(source: &Path, name: Option<&str>) -> anyhow::Result<String> {
+    Ok(match name {
+        Some(name) => name.to_owned(),
+        None => source
+            .file_name()
+            .context("Missing skill directory name")?
+            .to_string_lossy()
+            .into_owned(),
+    })
+}
+
 pub fn import_skill(source: &Path, name: Option<&str>, force: bool) -> anyhow::Result<String> {
     let source = source
         .canonicalize()
-        .context("Skill source does not exist")?;
-    let source = if source.is_file() {
-        source.parent().unwrap().to_path_buf()
-    } else {
-        source
-    };
+        .context(ErrorCode::NotFound.says("Skill source does not exist"))?;
+    let source = import_directory(source)?;
     if !source.join("SKILL.md").is_file() {
         bail!("No SKILL.md in {}", source.display());
     }
-    let id = name
-        .map(str::to_owned)
-        .unwrap_or_else(|| source.file_name().unwrap().to_string_lossy().into_owned());
-    validate_id(&id)?;
+    let id = import_id(&source, name)?;
+    validate_skill_name(&id)?;
     let destination = get_catalog_skill_dir(&id);
     if destination.canonicalize().ok().as_ref() == Some(&source) {
         return Ok(id);
@@ -184,11 +206,13 @@ pub fn import_skill(source: &Path, name: Option<&str>, force: bool) -> anyhow::R
     if fs::symlink_metadata(&destination).is_ok() && !force {
         bail!("Skill {id} already exists; use --force to replace it");
     }
+    // Unreadable metadata must stop the import before the directory is replaced.
+    load_skills_metadata()?;
     replace_directory(&destination, |stage| copy_dir_recursive(&source, stage))?;
     update_skill_metadata(&id, |meta| {
-        meta["sourceUrl"] = json!(format_home_path(&source));
-        meta["sourceKind"] = json!("local");
-        meta["installedAt"] = json!(chrono::Utc::now().to_rfc3339());
+        meta.source_url = Some(format_home_path(&source));
+        meta.source_kind = Some("local".into());
+        meta.installed_at = Some(chrono::Utc::now().to_rfc3339());
         Ok(())
     })?;
     Ok(id)
@@ -205,10 +229,10 @@ pub fn install_skill(input: &str, name: Option<&str>, force: bool) -> anyhow::Re
     let skill = download_skill(input, name)?;
     import_skill(skill.directory.path(), Some(&skill.id), force)?;
     update_skill_metadata(&skill.id, |meta| {
-        meta["sourceUrl"] = json!(skill.source_url);
-        meta["sourceKind"] = json!("github");
-        meta["sourceRef"] = json!(skill.source_ref);
-        meta["forked"] = json!(false);
+        meta.source_url = Some(skill.source_url);
+        meta.source_kind = Some("github".into());
+        meta.source_ref = Some(skill.source_ref);
+        meta.forked = Some(false);
         Ok(())
     })?;
     Ok(skill.id)
@@ -286,7 +310,7 @@ pub fn download_skill(input: &str, name: Option<&str>) -> anyhow::Result<Downloa
         .context("No SKILL.md at this GitHub path; specify the directory containing the skill")?;
     let frontmatter = parse_skill_frontmatter(&content);
     let id = name.map(str::to_owned).unwrap_or(frontmatter.name);
-    validate_id(&id)?;
+    validate_skill_name(&id)?;
     Ok(DownloadedSkill {
         directory: temporary,
         id,
@@ -302,7 +326,7 @@ pub fn skill_outdated(id: Option<&str>, all: bool) -> anyhow::Result<Value> {
     let metadata = load_skills_metadata()?;
     let skills = crate::catalog::store::list_skills()?;
     if let Some(id) = id {
-        get_skill(id)?.context("Skill not found in catalog")?;
+        get_skill(id)?.context(ErrorCode::NotFound.says("Skill not found in catalog"))?;
     }
     let mut statuses = Vec::new();
     for skill in skills {
@@ -332,8 +356,8 @@ pub fn skill_outdated(id: Option<&str>, all: bool) -> anyhow::Result<Value> {
                         status["detail"] = json!(error.to_string());
                     }
                 }
-                update_skill_metadata(&skill.id, |value| {
-                    value["upstreamCheckedAt"] = json!(chrono::Utc::now().to_rfc3339());
+                update_skill_metadata(&skill.id, |meta| {
+                    meta.upstream_checked_at = Some(chrono::Utc::now().to_rfc3339());
                     Ok(())
                 })?;
             }
@@ -343,11 +367,71 @@ pub fn skill_outdated(id: Option<&str>, all: bool) -> anyhow::Result<Value> {
     Ok(json!(statuses))
 }
 
+pub fn skill_metadata_entry(id: &str) -> anyhow::Result<SkillMetadataEntry> {
+    get_skill(id)?.context(ErrorCode::NotFound.says("Skill not found in catalog"))?;
+    Ok(load_skills_metadata()?
+        .skills
+        .remove(id)
+        .unwrap_or_default())
+}
+
+/// The stored entry exactly as written, for display.
 pub fn skill_metadata(id: &str) -> anyhow::Result<Value> {
-    get_skill(id)?.context("Skill not found in catalog")?;
+    get_skill(id)?.context(ErrorCode::NotFound.says("Skill not found in catalog"))?;
     Ok(read_value(&crate::paths::get_skills_metadata_path())?
         .get("skills")
         .and_then(|v| v.get(id))
         .cloned()
         .unwrap_or_else(|| json!({})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_urls_resolve_repository_revision_and_directory() {
+        for (url, expected) in [
+            ("https://github.com/o/r", ("o", "r", "HEAD", "")),
+            ("https://github.com/o/r.git", ("o", "r", "HEAD", "")),
+            (
+                "https://github.com/o/r/tree/v1/a/b",
+                ("o", "r", "v1", "a/b"),
+            ),
+            (
+                "https://github.com/o/r/blob/v1/a/SKILL.md",
+                ("o", "r", "v1", "a"),
+            ),
+            (
+                "https://github.com/o/r/blob/v1/SKILL.md",
+                ("o", "r", "v1", ""),
+            ),
+            (
+                "https://raw.githubusercontent.com/o/r/v1/a/SKILL.md",
+                ("o", "r", "v1", "a"),
+            ),
+        ] {
+            let source = parse_github_source(url).unwrap();
+            assert_eq!(
+                (
+                    source.owner.as_str(),
+                    source.repo.as_str(),
+                    source.reference.as_str(),
+                    source.path.as_str()
+                ),
+                expected,
+                "{url}"
+            );
+        }
+        for url in [
+            "http://github.com/o/r",
+            "https://example.com/o/r",
+            "https://github.com/o",
+            "https://github.com/o/r/issues/1",
+            "https://github.com/o/r/tree",
+            "https://raw.githubusercontent.com/o/r",
+        ] {
+            assert!(parse_github_source(url).is_err(), "{url}");
+        }
+    }
 }

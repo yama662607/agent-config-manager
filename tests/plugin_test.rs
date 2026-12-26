@@ -1,4 +1,4 @@
-mod common;
+pub mod common;
 use common::*;
 use std::fs;
 fn source(f: &Fixture) -> std::path::PathBuf {
@@ -157,6 +157,7 @@ fn discovery_and_repair_preserve_existing_payload() {
         "catalog/plugins/fixture-plugin/commands/command.md",
         "local edit",
     );
+    write(&source.join("skills/alpha/.DS_Store"), "finder");
     f.ok(&["plugin", "repair"]);
     assert!(!f
         .catalog
@@ -167,6 +168,10 @@ fn discovery_and_repair_preserve_existing_payload() {
         .catalog
         .join("plugins/fixture-plugin/skills/alpha/scripts/run.sh")
         .is_file());
+    assert!(!f
+        .catalog
+        .join("plugins/fixture-plugin/skills/alpha/.DS_Store")
+        .exists());
     assert_eq!(
         fs::read_to_string(f.catalog.join("plugins/fixture-plugin/commands/command.md")).unwrap(),
         "local edit"
@@ -242,4 +247,58 @@ fn catalog_scope_never_installs_providers_and_removal_keeps_source() {
     assert!(source.join("skills/alpha/SKILL.md").is_file());
     assert!(!f.catalog.join("plugins/fixture-plugin").exists());
     assert!(fs::symlink_metadata(f.catalog.join("skills/alpha")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn keep_skills_reports_completed_deployment_when_uninstall_fails() {
+    let f = Fixture::new();
+    f.providers();
+    let source = source(&f);
+    f.ok(&["plugin", "import", source.to_str().unwrap()]);
+    f.mock_ok(&["plugin", "install", "fixture-plugin", "-t", "codex"]);
+    let metadata = f.catalog.join("plugins-metadata.toml");
+    let before = fs::read(&metadata).unwrap();
+    f.file("home/fail-provider", "fail");
+    let out = f.mocked(&[
+        "plugin",
+        "remove",
+        "fixture-plugin",
+        "--keep-skills",
+        "-t",
+        "codex",
+        "--json",
+    ]);
+    assert!(!out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["completedOperations"][0]["operation"],
+        "plugin.keep-skills"
+    );
+    assert_eq!(report["retryTargets"], serde_json::json!(["codex"]));
+    assert!(f.home.join(".codex/skills/alpha/scripts/run.sh").is_file());
+    assert_eq!(fs::read(&metadata).unwrap(), before);
+}
+
+#[test]
+fn status_shares_definitions_but_resolves_the_two_scopes_independently() {
+    let f = Fixture::new();
+    f.file(
+        "catalog/plugins/tools/plugin.json",
+        r#"{"name":"tools","mcpServers":{"demo":{"command":"echo"}}}"#,
+    );
+    f.file(
+        "catalog/plugins-metadata.toml",
+        "[plugins.tools]\ninstalledFor = ['claude']\n",
+    );
+    let default = f.json(&["status", "-t", "claude"]);
+    let project = f.json(&["status", "--project", "-t", "claude"]);
+    let home = f.json(&["status", "--home", "-t", "claude"]);
+    assert_eq!(default["mcps"], project["mcps"]);
+    assert_eq!(default["plugins"], home["plugins"]);
+    assert_eq!(project["plugins"]["enabledCount"], 0);
+    assert_eq!(project["mcps"]["totalCount"], 0);
+    assert_eq!(home["plugins"]["enabledCount"], 1);
+    assert_eq!(home["mcps"]["servers"][0]["name"], "tools:demo");
+    assert_eq!(home["mcps"]["servers"][0]["recipe"]["command"], "echo");
 }

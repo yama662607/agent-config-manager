@@ -46,6 +46,14 @@ impl TargetName {
             _ => self.spec().display_name,
         }
     }
+    pub(crate) fn compact_label(&self, width: usize) -> &'static str {
+        match self {
+            Self::DeepSeek => "DeepSeek",
+            Self::Claude if width < 12 => "Claude",
+            _ => self.display_name(),
+        }
+    }
+
     pub fn short_code(&self) -> &'static str {
         match self {
             Self::Profile(instance) => &instance.short_code,
@@ -63,18 +71,7 @@ impl TargetName {
     }
     pub fn available() -> Vec<Self> {
         crate::targets::global_registry()
-            .map(|r| {
-                r.all()
-                    .iter()
-                    .map(|instance| {
-                        if instance.builtin {
-                            instance.provider
-                        } else {
-                            Self::Profile(instance)
-                        }
-                    })
-                    .collect()
-            })
+            .map(|r| r.all().iter().map(|instance| instance.target()).collect())
             .unwrap_or_else(|_| Self::all().to_vec())
     }
 }
@@ -226,16 +223,32 @@ impl SkillPlacementState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SkillPlacement {
-    pub state: SkillPlacementState,
-    pub path: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub link_target: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub digest: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_digest: Option<String>,
+/// Where a listed skill or MCP server is defined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResourceSource {
+    Catalog,
+    /// Only in a provider's own configuration.
+    Inline,
+    Plugin,
+}
+
+/// One target's MCP definition compared with the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpState {
+    Synced,
+    Differs,
+    Disabled,
+    Inline,
+    Plugin,
+    Missing,
+}
+
+impl McpState {
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Missing | Self::Disabled)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,7 +256,7 @@ pub struct SkillStatus {
     pub name: String,
     pub enabled: bool,
     pub targets: Vec<TargetName>,
-    pub source: String,
+    pub source: ResourceSource,
     pub placement: HashMap<TargetName, SkillPlacementState>,
 }
 
@@ -262,8 +275,8 @@ pub struct McpStatus {
     pub enabled: bool,
     pub targets: Vec<TargetName>,
     pub recipe: McpRecipe,
-    pub source: String,
-    pub state: HashMap<TargetName, String>,
+    pub source: ResourceSource,
+    pub state: HashMap<TargetName, McpState>,
     pub deployed: HashMap<TargetName, McpRecipe>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog: Option<McpRecipe>,

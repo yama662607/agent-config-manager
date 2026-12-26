@@ -1,0 +1,4 @@
+interface:
+  display_name: "Verify ACM"
+  short_description: "Check ACM behavior, regressions and packaging"
+  default_prompt: "Use $verify to check this ACM change and report the evidence and any gaps."

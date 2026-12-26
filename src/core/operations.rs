@@ -1,28 +1,190 @@
+use crate::core::redact::redact_text;
+use crate::error::{CodedError, ErrorCode};
 use crate::types::TargetName;
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+
 use std::fmt;
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct Failure {
+    code: &'static str,
+    pub(crate) message: String,
+}
+
+impl Failure {
+    fn from_error(error: &anyhow::Error) -> Self {
+        Self {
+            code: error_code(error),
+            message: redact_text(&format!("{error:#}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct Item<T = Value> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) target: Option<TargetName>,
+    pub(crate) resource: String,
+    #[serde(flatten)]
+    pub(crate) result: ItemResult<T>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub(crate) enum ItemResult<T = Value> {
+    Success {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<T>,
+    },
+    Failed {
+        error: Failure,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<Value>,
+    },
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Envelope {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resource: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    results: Option<Vec<Item>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_targets: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_resources: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    completed_operations: Vec<Envelope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<Failure>,
+    #[serde(flatten)]
+    fields: Map<String, Value>,
+}
+
+impl Envelope {
+    pub fn success(message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            message: Some(message.into()),
+            ..Self::default()
+        }
+    }
+
+    fn fields(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(fields) => fields,
+            data => Map::from_iter([("data".into(), data)]),
+        }
+    }
+
+    pub fn failure(code: &'static str, message: String) -> Self {
+        Self {
+            error: Some(Failure { code, message }),
+            ..Self::default()
+        }
+    }
+
+    fn with_fields(mut self, value: Value) -> Self {
+        self.fields = Self::fields(value);
+        self.fields.remove("ok");
+        if self.error.is_some() {
+            self.fields.remove("error");
+        }
+        if self.results.is_some() {
+            self.fields.remove("results");
+        }
+        if self.retry_targets.is_some() {
+            self.fields.remove("retryTargets");
+        }
+        self
+    }
+
+    pub fn output(value: Value, reports: &[Self]) -> anyhow::Result<Value> {
+        if reports.is_empty() {
+            return Ok(value);
+        }
+        let results = reports
+            .iter()
+            .flat_map(|r| r.results.iter().flatten().cloned())
+            .collect();
+        let report = Self {
+            ok: true,
+            results: Some(results),
+            retry_targets: Some(vec![]),
+            ..Self::default()
+        };
+        Ok(serde_json::to_value(report.with_fields(value))?)
+    }
+
+    pub fn error_response(
+        error: &anyhow::Error,
+        value: Option<Value>,
+        completed: Vec<Self>,
+    ) -> OperationFailure {
+        let mut report = if let Some(failure) = error.downcast_ref::<OperationFailure>() {
+            failure.report.clone()
+        } else {
+            Self {
+                error: Some(Failure::from_error(error)),
+                ..Self::default()
+            }
+            .with_fields(value.unwrap_or_else(|| json!({})))
+        };
+        if !completed.is_empty() {
+            report.completed_operations = completed;
+        }
+        OperationFailure { report }
+    }
+
+    pub fn verification(fields: Value, retry: Vec<String>) -> anyhow::Result<Value> {
+        let ok = retry.is_empty();
+        const MESSAGE:&str="Some native plugin identities or provider states could not be verified; unknown records were retained";
+        let report = Self {
+            ok,
+            operation: Some("plugin.verify".into()),
+            retry_targets: Some(retry),
+            error: (!ok).then(|| Failure {
+                code: "verification_unknown",
+                message: MESSAGE.into(),
+            }),
+            ..Self::default()
+        }
+        .with_fields(fields);
+        if !ok {
+            return Err(OperationFailure { report }.into());
+        }
+        Ok(serde_json::to_value(report)?)
+    }
+}
 
 #[derive(Debug)]
 pub struct OperationFailure {
-    pub report: Value,
+    pub report: Envelope,
 }
 
 impl fmt::Display for OperationFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = self.report["error"]["message"]
-            .as_str()
-            .unwrap_or("Operation failed");
+        let message = self
+            .report
+            .error
+            .as_ref()
+            .map_or("Operation failed", |e| e.message.as_str());
         write!(f, "{message}")?;
-        if let Some(results) = self.report["results"].as_array() {
-            for item in results {
-                if item["status"] == "failed" {
-                    write!(
-                        f,
-                        "; {}: {}",
-                        item["target"].as_str().unwrap_or("operation"),
-                        item["error"]["message"].as_str().unwrap_or("failed")
-                    )?;
-                }
+        for item in self.report.results.iter().flatten() {
+            if let ItemResult::Failed { error, .. } = &item.result {
+                write!(
+                    f,
+                    "; {}: {}",
+                    item.target.map_or("operation", |t| t.as_str()),
+                    error.message
+                )?;
             }
         }
         Ok(())
@@ -30,10 +192,76 @@ impl fmt::Display for OperationFailure {
 }
 impl std::error::Error for OperationFailure {}
 
+#[derive(Default)]
+pub(crate) struct Batch<T = Value> {
+    pub(crate) results: Vec<Item<T>>,
+    retry_targets: Vec<String>,
+    retry_resources: Vec<String>,
+}
+
+impl<T> Batch<T> {
+    pub(crate) fn has_failures(&self) -> bool {
+        !self.retry_resources.is_empty()
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        target: Option<TargetName>,
+        resource: &str,
+        result: anyhow::Result<Option<T>>,
+    ) {
+        let result = match result {
+            Ok(detail) => ItemResult::Success { detail },
+            Err(error) => {
+                let nested = error.downcast_ref::<OperationFailure>().map(|e| &e.report);
+                if let Some(target) = target {
+                    self.retry_targets.push(target.to_string());
+                } else if let Some(nested) = nested {
+                    self.retry_targets
+                        .extend(nested.retry_targets.iter().flatten().cloned());
+                }
+                self.retry_resources.push(resource.into());
+                let detail = nested
+                    .map(|report| json!(report))
+                    .or_else(|| target.is_none().then_some(Value::Null));
+                ItemResult::Failed {
+                    error: Failure::from_error(&error),
+                    detail,
+                }
+            }
+        };
+        self.results.push(Item {
+            target,
+            resource: resource.into(),
+            result,
+        });
+    }
+}
+
+impl Batch {
+    fn report(self, operation: String, resource: Option<String>, message: &str) -> Envelope {
+        let ok = !self.has_failures();
+        let retry_resources = resource.is_none().then_some(self.retry_resources);
+        Envelope {
+            ok,
+            operation: Some(operation),
+            resource,
+            results: Some(self.results),
+            retry_targets: Some(self.retry_targets),
+            retry_resources,
+            error: (!ok).then(|| Failure {
+                code: "operation_failed",
+                message: message.into(),
+            }),
+            ..Envelope::default()
+        }
+    }
+}
+
 pub struct OperationReport {
     operation: String,
     resource: String,
-    results: Vec<Value>,
+    batch: Batch,
 }
 
 impl OperationReport {
@@ -41,155 +269,44 @@ impl OperationReport {
         Self {
             operation: operation.into(),
             resource: resource.into(),
-            results: Vec::new(),
+            batch: Batch::default(),
         }
     }
 
     pub fn push(&mut self, target: TargetName, result: anyhow::Result<Value>) {
-        self.results.push(match result {
-            Ok(detail) => json!({"target":target,"resource":self.resource,"status":"success","detail":detail}),
-            Err(error) => {
-                let mut item = json!({"target":target,"resource":self.resource,"status":"failed","error":{"code":error_code(&error),"message":redact_text(&format!("{error:#}"))}});
-                if let Some(failure) = error.downcast_ref::<OperationFailure>() {
-                    item["detail"] = failure.report.clone();
-                }
-                item
-            }
-        });
+        self.batch
+            .push(Some(target), &self.resource, result.map(Some));
     }
 
-    pub fn finish(self) -> anyhow::Result<Value> {
-        let retry: Vec<_> = self
-            .results
-            .iter()
-            .filter(|item| item["status"] == "failed")
-            .map(|item| item["target"].clone())
-            .collect();
-        let ok = retry.is_empty();
-        let mut report = json!({"ok":ok,"operation":self.operation,"resource":self.resource,"results":self.results,"retryTargets":retry});
-        if !ok {
-            report["error"] = json!({"code":"operation_failed","message":"One or more targets failed; successful targets were retained"});
+    pub fn finish(self) -> anyhow::Result<Envelope> {
+        let report = self.batch.report(
+            self.operation,
+            Some(self.resource),
+            "One or more targets failed; successful targets were retained",
+        );
+        if !report.ok {
             return Err(OperationFailure { report }.into());
         }
         Ok(report)
     }
 }
 
-pub fn error_code(error: &anyhow::Error) -> &'static str {
-    if error.downcast_ref::<OperationFailure>().is_some() {
-        return "operation_failed";
-    }
-    let message = error.to_string().to_lowercase();
-    if message.contains("conflict")
-        || message.contains("modified")
-        || message.contains("local edit")
-    {
-        "conflict"
-    } else if message.contains("not found") || message.contains("does not exist") {
-        "not_found"
-    } else if message.contains("permission") {
-        "permission_denied"
-    } else if message.contains("timed out") || message.contains("timeout") {
-        "timeout"
-    } else {
-        "operation_failed"
-    }
-}
-
-pub fn redact_text(text: &str) -> String {
-    use std::sync::OnceLock;
-    static PATTERNS: OnceLock<Vec<regex::Regex>> = OnceLock::new();
-    let text = if let Ok(value) = serde_json::from_str::<Value>(text) {
-        if value.is_object() || value.is_array() {
-            redact_value(&value).to_string()
-        } else {
-            text.to_owned()
+pub(crate) fn collect_targets<T: Serialize>(
+    operation: &str,
+    resource: &str,
+    targets: &[TargetName],
+    mut action: impl FnMut(TargetName) -> anyhow::Result<T>,
+) -> anyhow::Result<(Envelope, Vec<Value>)> {
+    let mut report = OperationReport::new(operation, resource);
+    let mut values = Vec::new();
+    for &target in targets {
+        let result = action(target).and_then(|value| Ok(serde_json::to_value(value)?));
+        if let Ok(value) = &result {
+            values.push(value.clone());
         }
-    } else {
-        text.to_owned()
-    };
-    let patterns = PATTERNS.get_or_init(|| [
-        r#"(?is)["']?(?:env|headers)["']?\s*[:=]\s*\{[^}]*\}"#,
-        r"(?i)(?:sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{16,}|github_pat_[a-z0-9_]{16,}|npm_[a-z0-9]{16,}|AKIA[A-Z0-9]{16})",
-        r#"(?i)(?:bearer\s+)[^\s"']+"#,
-        r#"(?i)["']?(?:token|password|secret|api[_-]?key|authorization|access[_-]?token|client[_-]?secret)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;}]+)"#,
-        r#"(?i)--(?:token|password|secret|api[_-]?key|authorization|access[_-]?token|client[_-]?secret)\s+(?:"[^"]*"|'[^']*'|[^\s]+)"#,
-        r"(?i)https?://[^\s/]+:[^\s/@]+@",
-    ].iter().map(|pattern| regex::Regex::new(pattern).expect("redaction expression")).collect());
-    patterns.iter().fold(text, |result, pattern| {
-        pattern.replace_all(&result, "[REDACTED]").into_owned()
-    })
-}
-
-pub fn redact_value(value: &Value) -> Value {
-    match value {
-        Value::Object(fields) => Value::Object(
-            fields
-                .iter()
-                .map(|(key, value)| {
-                    let lower: String = key
-                        .chars()
-                        .filter(|c| c.is_alphanumeric())
-                        .flat_map(char::to_lowercase)
-                        .collect();
-                    let protected = lower == "env" || lower == "headers" || sensitive_name(&lower);
-                    (
-                        key.clone(),
-                        if protected {
-                            json!("[REDACTED]")
-                        } else {
-                            redact_value(value)
-                        },
-                    )
-                })
-                .collect(),
-        ),
-        Value::Array(values) => {
-            let mut hide_next = false;
-            Value::Array(
-                values
-                    .iter()
-                    .map(|value| {
-                        if hide_next {
-                            hide_next = false;
-                            return json!("[REDACTED]");
-                        }
-                        if let Some(text) = value.as_str() {
-                            if text.starts_with('-')
-                                && !text.contains('=')
-                                && sensitive_name(
-                                    &text
-                                        .chars()
-                                        .filter(|c| c.is_alphanumeric())
-                                        .flat_map(char::to_lowercase)
-                                        .collect::<String>(),
-                                )
-                            {
-                                hide_next = true;
-                                return json!(text);
-                            }
-                        }
-                        redact_value(value)
-                    })
-                    .collect(),
-            )
-        }
-        Value::String(text) => json!(redact_text(text)),
-        _ => value.clone(),
+        report.push(target, result);
     }
-}
-
-fn sensitive_name(name: &str) -> bool {
-    [
-        "token",
-        "secret",
-        "password",
-        "authorization",
-        "apikey",
-        "credential",
-    ]
-    .iter()
-    .any(|field| name.contains(field))
+    Ok((report.finish()?, values))
 }
 
 pub fn collect_resources(
@@ -197,96 +314,189 @@ pub fn collect_resources(
     ids: &[String],
     mut action: impl FnMut(&str) -> anyhow::Result<Value>,
 ) -> anyhow::Result<Value> {
+    let mut batch = Batch::default();
     let mut values = Vec::new();
-    let mut results = Vec::new();
-    let mut retry_resources = Vec::new();
-    let mut retry_targets = std::collections::BTreeSet::new();
     for id in ids {
-        match action(id) {
-            Ok(value) => {
-                results.push(json!({"resource":id,"status":"success","detail":value}));
-                values.push(value);
-            }
-            Err(error) => {
-                retry_resources.push(id.clone());
-                let detail = error
-                    .downcast_ref::<OperationFailure>()
-                    .map(|failure| failure.report.clone())
-                    .unwrap_or(Value::Null);
-                for target in detail["retryTargets"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    retry_targets.insert(target.to_owned());
-                }
-                results.push(json!({"resource":id,"status":"failed","error":{"code":error_code(&error),"message":redact_text(&format!("{error:#}"))},"detail":detail}));
-            }
+        let result = action(id);
+        if let Ok(value) = &result {
+            values.push(value.clone());
         }
+        batch.push(None, id, result.map(Some));
     }
-    if !retry_resources.is_empty() {
-        return Err(OperationFailure{report:json!({"ok":false,"operation":operation,"results":results,"retryResources":retry_resources,"retryTargets":retry_targets,"error":{"code":"operation_failed","message":"One or more resources failed; successful resources were retained"}})}.into());
+    if batch.retry_resources.is_empty() {
+        return Ok(Value::Array(values));
     }
-    Ok(json!(values))
+    sort_unique(&mut batch.retry_targets);
+    let report = batch.report(
+        operation.into(),
+        None,
+        "One or more resources failed; successful resources were retained",
+    );
+    Err(OperationFailure { report }.into())
 }
 
-pub fn redact_command_output(text: &str, args: &[String]) -> String {
-    fn collect(value: &Value, protected: bool, secrets: &mut Vec<String>) {
-        match value {
-            Value::Object(fields) => {
-                for (key, value) in fields {
-                    let name = key
-                        .chars()
-                        .filter(|c| c.is_alphanumeric())
-                        .flat_map(char::to_lowercase)
-                        .collect::<String>();
-                    collect(
-                        value,
-                        protected || name == "env" || name == "headers" || sensitive_name(&name),
-                        secrets,
-                    );
-                }
-            }
-            Value::Array(values) => {
-                let mut next = false;
-                for value in values {
-                    collect(value, protected || next, secrets);
-                    next = value.as_str().is_some_and(|value| {
-                        value.starts_with('-') && sensitive_name(&value.to_lowercase())
-                    });
-                }
-            }
-            Value::String(value) if protected && !value.is_empty() => secrets.push(value.clone()),
-            _ => {}
+fn sort_unique(items: &mut Vec<String>) {
+    items.sort();
+    items.dedup();
+}
+
+#[derive(Default)]
+pub(crate) struct McpUpdates {
+    batch: Batch,
+    updated: Vec<String>,
+}
+impl McpUpdates {
+    pub fn push(&mut self, target: TargetName, name: &str, result: anyhow::Result<()>) {
+        if result.is_ok() {
+            self.updated.push(format!("Updated {target}: {name}"));
         }
+        self.batch.push(Some(target), name, result.map(|_| None));
     }
-    let mut secrets = Vec::new();
-    let mut next = false;
-    for arg in args {
-        if next && !arg.is_empty() {
-            secrets.push(arg.clone());
+
+    pub fn finish(mut self) -> anyhow::Result<Vec<String>> {
+        if self.batch.retry_targets.is_empty() {
+            return Ok(self.updated);
         }
-        next = arg.starts_with('-') && sensitive_name(&arg.to_lowercase());
-        if let Ok(value) = serde_json::from_str::<Value>(arg) {
-            collect(&value, false, &mut secrets);
+        sort_unique(&mut self.batch.retry_targets);
+        sort_unique(&mut self.batch.retry_resources);
+        let report = self
+            .batch
+            .report(
+                "mcp.update".into(),
+                None,
+                "One or more MCP updates failed; successful updates were retained",
+            )
+            .with_fields(json!({"updated":self.updated}));
+        Err(OperationFailure { report }.into())
+    }
+}
+pub fn error_code(error: &anyhow::Error) -> &'static str {
+    if error.downcast_ref::<OperationFailure>().is_some() {
+        return ErrorCode::OperationFailed.as_str();
+    }
+    error
+        .downcast_ref::<CodedError>()
+        .map_or_else(|| code_from_text(&error.to_string()), |coded| coded.code)
+        .as_str()
+}
+
+/// Provider commands and the operating system describe failures only in words.
+fn code_from_text(message: &str) -> ErrorCode {
+    let message = message.to_lowercase();
+    let mentions = |words: &[&str]| words.iter().any(|word| message.contains(word));
+    if mentions(&["conflict", "modified", "local edit"]) {
+        ErrorCode::Conflict
+    } else if mentions(&["not found", "does not exist"]) {
+        ErrorCode::NotFound
+    } else if mentions(&["permission"]) {
+        ErrorCode::PermissionDenied
+    } else if mentions(&["timed out", "timeout"]) {
+        ErrorCode::Timeout
+    } else {
+        ErrorCode::OperationFailed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::{anyhow, bail, Context};
+
+    #[test]
+    fn a_coded_error_keeps_its_code_when_reworded_or_wrapped() {
+        let missing = ErrorCode::NotFound.says("no such skill");
+        assert_eq!(error_code(&anyhow!(missing)), "not_found");
+        let context = None::<()>
+            .context(ErrorCode::NotFound.says("no such skill"))
+            .context("while updating")
+            .unwrap_err();
+        assert_eq!(error_code(&context), "not_found");
+        assert_eq!(format!("{context:#}"), "while updating: no such skill");
+        // The words of a path or name must not override the code.
+        let failed = || -> anyhow::Result<()> {
+            bail!(ErrorCode::Timeout.says("gave up on /tmp/conflict/not found"))
+        };
+        assert_eq!(error_code(&failed().unwrap_err()), "timeout");
+    }
+
+    #[test]
+    fn external_failures_are_classified_by_their_text() {
+        for (text, code) in [
+            ("claude failed: server was modified", "conflict"),
+            ("codex failed: plugin not found", "not_found"),
+            ("Permission denied (os error 13)", "permission_denied"),
+            ("connection timed out", "timeout"),
+            ("something else", "operation_failed"),
+        ] {
+            assert_eq!(error_code(&anyhow!(text)), code, "{text}");
         }
-        if next {
-            if let Some((_, value)) = arg.split_once('=') {
-                if !value.is_empty() {
-                    secrets.push(value.to_owned());
-                }
-                next = false;
+        let failure = OperationFailure {
+            report: Envelope::default(),
+        };
+        assert_eq!(error_code(&failure.into()), "operation_failed");
+    }
+
+    #[test]
+    fn nested_failures_keep_successes_and_distinct_retry_targets() {
+        let ids = vec!["one".into(), "two".into(), "three".into()];
+        let err = collect_resources("batch", &ids, |id| {
+            if id == "two" {
+                return Ok(json!("ok"));
             }
-        }
+            let mut report = OperationReport::new("install", id);
+            report.push(TargetName::Codex, Ok(json!(true)));
+            report.push(TargetName::Claude, Err(anyhow!("unavailable")));
+            Ok(json!(report.finish()?))
+        })
+        .unwrap_err();
+        let value = json!(err.downcast_ref::<OperationFailure>().unwrap().report);
+        assert_eq!(value["retryTargets"], json!(["claude"]));
+        assert_eq!(value["retryResources"], json!(["one", "three"]));
+        assert_eq!(
+            value["results"][1],
+            json!({"status":"success","resource":"two","detail":"ok"})
+        );
+        assert_eq!(
+            value["results"][2]["detail"]["results"][0]["target"],
+            "codex"
+        );
     }
-    secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-    let mut result = text.to_owned();
-    for secret in secrets {
-        // Providers commonly echo the serialized request, including escaped newlines/quotes.
-        let encoded = serde_json::to_string(&secret).expect("string serialization");
-        result = result.replace(&encoded[1..encoded.len() - 1], "[REDACTED]");
-        result = result.replace(&secret, "[REDACTED]");
+
+    #[test]
+    fn completed_operations_survive_a_later_failure_with_non_object_output() {
+        let mut first = OperationReport::new("add", "one");
+        first.push(TargetName::Claude, Ok(json!(true)));
+        let failure = Envelope::error_response(
+            &anyhow!("permission denied"),
+            Some(json!([1])),
+            vec![first.finish().unwrap()],
+        );
+        let value = json!(failure.report);
+        assert_eq!(value["data"], json!([1]));
+        assert_eq!(value["error"]["code"], "permission_denied");
+        assert_eq!(
+            value["completedOperations"][0]["results"][0]["detail"],
+            true
+        );
+        assert!(value.get("retryTargets").is_none());
     }
-    redact_text(&result)
+
+    #[test]
+    fn plain_failures_distinguish_absent_and_null_details() {
+        let target = collect_targets(
+            "toggle",
+            "test",
+            &[TargetName::Claude],
+            |_| -> anyhow::Result<()> { bail!("offline") },
+        )
+        .unwrap_err();
+        let report = json!(target.downcast_ref::<OperationFailure>().unwrap().report);
+        assert!(report["results"][0].get("detail").is_none());
+        assert!(target.to_string().ends_with("; claude: offline"));
+        let resource =
+            collect_resources("update", &["test".into()], |_| bail!("offline")).unwrap_err();
+        let report = json!(resource.downcast_ref::<OperationFailure>().unwrap().report);
+        assert_eq!(report["results"][0].get("detail"), Some(&Value::Null));
+        assert!(resource.to_string().ends_with("; operation: offline"));
+    }
 }

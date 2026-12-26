@@ -1,5 +1,5 @@
-mod common;
-use agent_config_manager::core::operations::{redact_text, redact_value};
+pub mod common;
+use agent_config_manager::core::redact::{redact_text, redact_value};
 use common::*;
 use serde_json::{json, Value};
 use std::fs;
@@ -467,6 +467,46 @@ fn ambiguous_url_mcp_alias_requires_an_exact_native_key() {
             }
             assert!(!f.run(&args).status.success());
             assert_eq!(fs::read(&path).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn mcp_native_previews_match_edit_toggle_and_removal() {
+    let f = Fixture::new();
+    f.file(
+        "project/.codex/config.toml",
+        "[mcp_servers.demo]\ncommand = 'old'\nenabled = false\ncustom = 7\n",
+    );
+    let path = f.project.join(".codex/config.toml");
+    for (action, enabled, fields) in [
+        ("edit", false, json!(["recipe"])),
+        ("enable", true, json!(["enabled"])),
+        ("disable", false, json!(["enabled"])),
+        ("remove", false, json!(["enabled", "recipe"])),
+    ] {
+        let before = fs::read(&path).unwrap();
+        let mut args = vec!["mcp", action, "demo", "-t", "codex"];
+        if action == "edit" {
+            args.extend(["--command", "new"]);
+        }
+        args.push("--dry-run");
+        let plan = f.json(&args);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let change = &plan["changes"][0];
+        assert_eq!(change["changedFields"], fields, "{action}");
+        args.pop();
+        f.ok(&args);
+        let actual = &toml_file(&path)["mcp_servers"]["demo"];
+        let after = &change["after"];
+        if action == "remove" {
+            assert!(actual.is_null() && after.is_null());
+        } else {
+            assert_eq!(after["enabled"], enabled);
+            assert_eq!(actual["enabled"].as_bool().unwrap_or(true), enabled);
+            assert_eq!(after["recipe"]["command"], "new");
+            assert_eq!(actual["command"], after["recipe"]["command"]);
+            assert_eq!(actual["custom"], 7);
         }
     }
 }

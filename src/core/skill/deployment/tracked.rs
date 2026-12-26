@@ -1,7 +1,8 @@
 //! A review pins both trees. Recheck under the placement lock before committing.
 use super::*;
 use crate::core::placement::default_placement_mode;
-use crate::paths::{get_agent_mcp_config_path, get_catalog_skill_dir, get_catalog_skills_dir};
+use crate::core::skill::destination::{registry_path, Destination};
+use crate::paths::{get_catalog_skill_dir, get_catalog_skills_dir};
 use crate::storage::{object_at, update_value};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,14 +54,6 @@ pub struct Receipt {
     restore: Restore,
 }
 
-fn location(root: &Path, t: TargetName, name: &str) -> PathBuf {
-    if t.spec().uses_config_skill_registry {
-        get_agent_mcp_config_path(root, t)
-    } else {
-        get_skill_path(root, t, name)
-    }
-}
-
 impl Review {
     pub fn new(root: &Path, target: TargetName, name: &str, action: Action) -> Self {
         let mut plan = Self {
@@ -82,8 +75,7 @@ impl Review {
         crate::core::validate::validate_skill_name(&self.name)?;
         let scope = Scope::new(root, self.target, &self.name)?;
         let source = get_catalog_skill_dir(&self.name);
-        if self.target.spec().uses_config_skill_registry {
-            let path = location(root, self.target, &self.name);
+        if let Some(path) = registry_path(root, self.target) {
             crate::adapters::grok::skill_paths(&path)?;
             self.registry = Some(registry_fields(&crate::storage::read_value(&path)?));
             if self.action == Action::Add
@@ -135,7 +127,7 @@ impl Review {
                     if let Some(reason) =
                         conflict(Some(before), baseline(&scope)?.as_ref(), &desired)
                     {
-                        bail!("{reason}");
+                        bail!(reason.message());
                     }
                 }
                 self.source = Some(desired);
@@ -153,8 +145,9 @@ impl Review {
         }
         let name = &self.name;
         let target = self.target;
-        let path = location(root, target, name);
-        let restore = if target.spec().uses_config_skill_registry {
+        let destination = Destination::new(root, target, name);
+        let path = destination.path();
+        let restore = if destination.registry() {
             if self.action == Action::Update {
                 return Ok(None);
             }
@@ -207,8 +200,7 @@ impl Review {
         } else {
             let scope = Scope::new(root, target, name)?;
             check_destination(&scope, false)?;
-            let _lock = FileLock::acquire(&resource_lock_path(&scope.destination))?;
-            check_destination(&scope, false)?;
+            let _lock = lock_destination(&scope, false)?;
             let current = tree(&scope.destination, false)?;
             if current != self.before {
                 bail!("確認後に配布先が変わりました");
@@ -239,7 +231,7 @@ impl Review {
                     bail!("確認後に配布元が変わりました");
                 }
                 if let Some(reason) = conflict(current.as_ref(), previous.as_ref(), &desired) {
-                    bail!("{reason}");
+                    bail!(reason.message());
                 }
                 if current.as_ref() == Some(&desired) {
                     return Ok(None);
@@ -284,7 +276,8 @@ fn registry_fields(v: &Value) -> Value {
 
 impl Receipt {
     pub fn undo(&self, root: &Path, target: TargetName) -> anyhow::Result<()> {
-        if self.target != target.to_string() || self.path != location(root, target, &self.name) {
+        let destination = Destination::new(root, target, &self.name);
+        if self.target != target.to_string() || self.path != destination.path() {
             bail!("配布先が変わりました");
         }
         let scope = Scope::new(root, target, &self.name)?;
@@ -293,7 +286,7 @@ impl Receipt {
                 restore_skill_backup(root, &self.name, id, target, false, false)?;
             }
             Restore::Registry { before, after } => {
-                if !target.spec().uses_config_skill_registry {
+                if !destination.registry() {
                     bail!("対象外の設定です");
                 }
                 update_value(&self.path, |v| {
@@ -312,8 +305,7 @@ impl Receipt {
                 })?;
             }
             Restore::Link { before, after } => {
-                let _lock = FileLock::acquire(&resource_lock_path(&scope.destination))?;
-                check_destination(&scope, false)?;
+                let _lock = lock_destination(&scope, false)?;
                 let current = tree(&scope.destination, false)?;
                 if let Some(expected) = after {
                     if fs::read_link(&scope.destination).ok().as_ref() != Some(expected) {
@@ -340,13 +332,12 @@ impl Receipt {
 fn diff(old: &Path, new: &Path, before: &Tree, after: &Tree) -> Vec<String> {
     let mut lines = vec![];
     let delta = changes(Some(before), Some(after));
-    for (key, label) in [("added", "追加"), ("removed", "削除"), ("modified", "変更")] {
-        for name in delta[key]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
+    for (names, label) in [
+        (&delta.added, "追加"),
+        (&delta.removed, "削除"),
+        (&delta.modified, "変更"),
+    ] {
+        for name in names {
             if name.is_empty() {
                 continue;
             }
@@ -367,7 +358,7 @@ fn diff(old: &Path, new: &Path, before: &Tree, after: &Tree) -> Vec<String> {
                 if text.contains('\0') {
                     return None;
                 }
-                Some(crate::core::operations::redact_text(&text))
+                Some(crate::core::redact::redact_text(&text))
             };
             let (Some(a), Some(b)) = (read(old, before), read(new, after)) else {
                 lines.push("  本文は表示対象外です（大きなファイル、バイナリなど）".into());
@@ -446,5 +437,38 @@ fn text_changes(out: &mut Vec<String>, old: &[&str], new: &[&str], prefix: usize
             "{sign} {text}{}",
             if chars.next().is_some() { "…" } else { "" }
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(old: &[&str], new: &[&str], prefix: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        text_changes(&mut out, old, new, prefix);
+        out
+    }
+
+    #[test]
+    fn text_changes_split_hunks_around_unchanged_lines() {
+        assert_eq!(
+            lines(&["a", "same", "b"], &["A", "same", "b", "c"], 10),
+            ["@@ -11 +11 @@", "- a", "+ A", "@@ -14 +14 @@", "+ c"]
+        );
+        assert!(lines(&["same"], &["same"], 0).is_empty());
+    }
+
+    #[test]
+    fn text_changes_are_bounded_and_strip_control_characters() {
+        let old = vec!["x"; 500];
+        let output = lines(&old, &[], 0);
+        assert_eq!(output.len(), 121);
+        assert!(output.last().unwrap().contains("省略"));
+        let long = format!("\u{1b}{}", "y".repeat(241));
+        assert_eq!(
+            lines(&[], &[&long], 0)[1],
+            format!("+ {}…", "y".repeat(240))
+        );
     }
 }

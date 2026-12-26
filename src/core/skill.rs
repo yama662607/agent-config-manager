@@ -1,16 +1,19 @@
-use crate::adapters::grok::{register_skill_path, set_skill_disabled};
+pub(crate) mod batch;
+pub mod deployment;
+pub(crate) mod destination;
+pub(crate) mod history;
+pub(crate) mod plan;
 use crate::catalog::store::list_skills;
-use crate::core::placement::{
-    copy_skill_dir_to_config_with_options, default_placement_mode, inspect_skill_placement,
-    SkillPlacementMode,
-};
+use crate::core::placement::{default_placement_mode, inspect_skill_placement, SkillPlacementMode};
 use crate::core::validate::validate_skill_name;
-use crate::paths::{
-    get_agent_mcp_config_path, get_agent_skills_dir, get_catalog_skill_dir, get_catalog_skills_dir,
-    get_skill_path, home_dir,
+use crate::error::ErrorCode;
+use crate::paths::{get_agent_skills_dir, get_catalog_skill_dir, get_catalog_skills_dir, home_dir};
+use crate::types::{
+    ResourceSource, SkillPlacementState, SkillStatus, SkillWorkspaceStatus, TargetName,
 };
-use crate::types::{SkillPlacementState, SkillStatus, SkillWorkspaceStatus, TargetName};
 use anyhow::Context;
+use destination::{registry_path, Destination, Source, Strategy};
+use plan::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -36,8 +39,14 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
     project_root: P,
     targets: &[TargetName],
 ) -> anyhow::Result<SkillWorkspaceStatus> {
-    let root = project_root.as_ref();
-    let catalog_entries = list_skills()?;
+    workspace_status(project_root.as_ref(), targets, &list_skills()?)
+}
+
+pub(super) fn workspace_status(
+    root: &Path,
+    targets: &[TargetName],
+    catalog_entries: &[crate::types::SkillCatalogEntry],
+) -> anyhow::Result<SkillWorkspaceStatus> {
     let catalog_skills: HashSet<String> = catalog_entries.iter().map(|s| s.id.clone()).collect();
 
     let mut skill_map: HashMap<String, SkillStatus> = HashMap::new();
@@ -47,10 +56,10 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
         skill_map.insert(
             cat.id.clone(),
             SkillStatus {
-                name: cat.id,
+                name: cat.id.clone(),
                 enabled: false,
                 targets: Vec::new(),
-                source: "catalog".to_string(),
+                source: ResourceSource::Catalog,
                 placement: HashMap::new(),
             },
         );
@@ -58,8 +67,7 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
 
     // 2. Scan each target directory
     for &target in targets {
-        if target.spec().uses_config_skill_registry {
-            let config = get_agent_mcp_config_path(root, target);
+        if let Some(config) = registry_path(root, target) {
             for registered in crate::adapters::grok::skill_paths(&config)? {
                 let dir = crate::paths::expand_home(&registered);
                 if !dir.is_dir() {
@@ -80,7 +88,7 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
                             name: name.clone(),
                             enabled: false,
                             targets: Vec::new(),
-                            source: "inline".into(),
+                            source: ResourceSource::Inline,
                             placement: HashMap::new(),
                         });
                     if !disabled {
@@ -108,14 +116,10 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
                         continue;
                     }
 
-                    let cat_dir = if catalog_skills.contains(&name) {
-                        Some(get_catalog_skill_dir(&name))
-                    } else {
-                        None
-                    };
-
+                    // One unreadable copy must not hide the other skills; doctor reports the cause.
                     let placement =
-                        inspect_skill_placement(root, target, &name, cat_dir.as_deref());
+                        inspect_skill_placement(root, target, &name, &get_catalog_skill_dir(&name))
+                            .unwrap_or(SkillPlacementState::Unlinked);
 
                     let status = skill_map
                         .entry(name.clone())
@@ -124,22 +128,22 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
                             enabled: false,
                             targets: Vec::new(),
                             source: if catalog_skills.contains(&name) {
-                                "catalog".to_string()
+                                ResourceSource::Catalog
                             } else {
-                                "inline".to_string()
+                                ResourceSource::Inline
                             },
                             placement: HashMap::new(),
                         });
 
-                    if placement.state != SkillPlacementState::Missing
-                        && placement.state != SkillPlacementState::BrokenLink
+                    if placement != SkillPlacementState::Missing
+                        && placement != SkillPlacementState::BrokenLink
                     {
                         status.enabled = true;
                         if !status.targets.contains(&target) {
                             status.targets.push(target);
                         }
                     }
-                    status.placement.insert(target, placement.state);
+                    status.placement.insert(target, placement);
                 }
             }
         }
@@ -176,7 +180,7 @@ pub fn skill_add<P: AsRef<Path>>(
     skill_add_with_options(project_root, skill_id, targets, placement, false)
 }
 
-pub use crate::core::skill_history::{list_skill_backups, restore_skill_backup};
+pub use crate::core::skill::deployment::{list_skill_backups, restore_skill_backup};
 
 pub fn preview_skill_add<P: AsRef<Path>>(
     project_root: P,
@@ -185,32 +189,55 @@ pub fn preview_skill_add<P: AsRef<Path>>(
     placement: Option<SkillPlacementMode>,
     force: bool,
 ) -> anyhow::Result<serde_json::Value> {
+    Ok(serde_json::to_value(plan_skill_add(
+        project_root,
+        skill_id,
+        targets,
+        placement,
+        force,
+    )?)?)
+}
+
+pub(crate) fn plan_skill_add<P: AsRef<Path>>(
+    project_root: P,
+    skill_id: &str,
+    targets: &[TargetName],
+    placement: Option<SkillPlacementMode>,
+    force: bool,
+) -> anyhow::Result<SkillPlan> {
     validate_skill_name(skill_id)?;
     let root = project_root.as_ref();
     let source = get_catalog_skill_dir(skill_id);
     if !source.join("SKILL.md").is_file() {
-        anyhow::bail!("Skill {skill_id} not found in catalog");
+        anyhow::bail!(ErrorCode::NotFound.says(format!("Skill {skill_id} not found in catalog")));
     }
     let mode = placement.unwrap_or_else(|| default_placement_mode(root));
-    let mut plans = Vec::new();
-    for &target in targets {
-        if target.spec().uses_config_skill_registry {
-            let config = get_agent_mcp_config_path(root, target);
-            let registered = crate::adapters::grok::is_skill_path_registered(
-                &config,
-                &get_catalog_skills_dir().display().to_string(),
-            )?;
-            let disabled = crate::adapters::grok::is_skill_disabled(&config, skill_id)?;
-            plans.push(serde_json::json!({"skill": skill_id, "target": target, "path": config, "action": if registered && !disabled { "unchanged" } else { "register" }, "blocked": false}));
-        } else {
-            plans.push(crate::core::skill_history::preview_skill_placement(
-                root, target, skill_id, &source, mode, force,
-            )?);
-        }
-    }
-    Ok(
-        serde_json::json!({"resource": "skill", "operation": "add", "dryRun": true, "blocked": plans.iter().any(|p| p["blocked"] == true), "targets": plans}),
-    )
+    let plans = targets
+        .iter()
+        .map(|&target| plan_target(root, skill_id, target, mode, force))
+        .collect::<anyhow::Result<_>>()?;
+    Ok(SkillPlan::new("add", plans))
+}
+
+fn plan_target(
+    root: &Path,
+    skill: &str,
+    target: TargetName,
+    mode: SkillPlacementMode,
+    force: bool,
+) -> anyhow::Result<TargetPlan> {
+    let change = Destination::new(root, target, skill).plan(
+        Source::Catalog,
+        &get_catalog_skill_dir(skill),
+        mode,
+        force,
+    )?;
+    Ok(TargetPlan {
+        target,
+        skill: skill.into(),
+        change,
+        mode: None,
+    })
 }
 
 pub fn skill_add_with_options<P: AsRef<Path>>(
@@ -220,38 +247,29 @@ pub fn skill_add_with_options<P: AsRef<Path>>(
     placement: Option<SkillPlacementMode>,
     force: bool,
 ) -> anyhow::Result<()> {
-    let preview = preview_skill_add(&project_root, skill_id, targets, placement, force)?;
+    let preview = plan_skill_add(&project_root, skill_id, targets, placement, force)?;
     reject_skill_conflicts(&preview)?;
     validate_skill_name(skill_id)?;
 
     let root = project_root.as_ref();
     let source_dir = get_catalog_skill_dir(skill_id);
     if !source_dir.exists() {
-        anyhow::bail!(
+        anyhow::bail!(ErrorCode::NotFound.says(format!(
             "Skill '{}' not found in catalog. Use `acm skill link` or `acm skill install` first.",
             skill_id
-        );
+        )));
     }
 
     let mode = placement.unwrap_or_else(|| default_placement_mode(root));
     crate::paths::warn_unsupported_scope(root, targets, "skills");
 
     for &target in targets {
-        if target.spec().uses_config_skill_registry {
-            let registry_config = get_agent_mcp_config_path(root, target);
-            let catalog_skills = get_catalog_skills_dir();
-            register_skill_path(&registry_config, &catalog_skills.display().to_string())?;
-            set_skill_disabled(&registry_config, skill_id, false)?;
-        } else {
-            copy_skill_dir_to_config_with_options(
-                root,
-                target,
-                skill_id,
-                &source_dir,
-                mode,
-                force,
-            )?;
-        }
+        Destination::new(root, target, skill_id).deploy(
+            Source::Catalog,
+            &source_dir,
+            mode,
+            force,
+        )?;
     }
 
     Ok(())
@@ -267,12 +285,7 @@ pub fn skill_remove<P: AsRef<Path>>(
     let root = project_root.as_ref();
 
     for &target in targets {
-        if target.spec().uses_config_skill_registry {
-            let registry_config = get_agent_mcp_config_path(root, target);
-            set_skill_disabled(&registry_config, skill_name, true)?;
-        } else {
-            crate::core::skill_history::remove_skill_placement(root, target, skill_name)?;
-        }
+        Destination::new(root, target, skill_name).remove()?;
     }
 
     Ok(())
@@ -288,23 +301,28 @@ pub fn skill_update<P: AsRef<Path>>(
     skill_update_with_placement(project_root, skill_name_filter, targets, force, None)
 }
 
-fn reject_skill_conflicts(preview: &serde_json::Value) -> anyhow::Result<()> {
-    let conflicts: Vec<_> = preview["targets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|plan| plan["blocked"] == true)
-        .map(|plan| {
-            format!(
-                "{}/{}: {}",
-                plan["target"].as_str().unwrap_or("?"),
-                plan["skill"].as_str().unwrap_or("?"),
-                plan["conflict"].as_str().unwrap_or("conflict")
-            )
+fn reject_skill_conflicts(preview: &SkillPlan) -> anyhow::Result<()> {
+    let conflicts: Vec<_> = preview
+        .targets
+        .iter()
+        .filter_map(|plan| {
+            let Change::Directory(d) = &plan.change else {
+                return None;
+            };
+            d.blocked.then(|| {
+                format!(
+                    "{}/{}: {}",
+                    plan.target,
+                    plan.skill,
+                    d.conflict.unwrap_or("conflict")
+                )
+            })
         })
         .collect();
     if !conflicts.is_empty() {
-        anyhow::bail!("Skill update conflicts: {}", conflicts.join("; "));
+        anyhow::bail!(
+            ErrorCode::Conflict.says(format!("Skill update conflicts: {}", conflicts.join("; ")))
+        );
     }
     Ok(())
 }
@@ -316,11 +334,27 @@ pub fn preview_skill_update<P: AsRef<Path>>(
     force: bool,
     placement: Option<SkillPlacementMode>,
 ) -> anyhow::Result<serde_json::Value> {
+    Ok(serde_json::to_value(plan_skill_update(
+        project_root,
+        skill_name_filter,
+        targets,
+        force,
+        placement,
+    )?)?)
+}
+
+pub(crate) fn plan_skill_update<P: AsRef<Path>>(
+    project_root: P,
+    skill_name_filter: Option<&str>,
+    targets: &[TargetName],
+    force: bool,
+    placement: Option<SkillPlacementMode>,
+) -> anyhow::Result<SkillPlan> {
     let root = project_root.as_ref();
     if let Some(id) = skill_name_filter {
         validate_skill_name(id)?;
         if !get_catalog_skill_dir(id).join("SKILL.md").is_file() {
-            anyhow::bail!("Skill {id} not found in catalog");
+            anyhow::bail!(ErrorCode::NotFound.says(format!("Skill {id} not found in catalog")));
         }
     }
     let mut plans = Vec::new();
@@ -338,7 +372,7 @@ pub fn preview_skill_update<P: AsRef<Path>>(
                 .get(&target)
                 .copied()
                 .unwrap_or(SkillPlacementState::Missing);
-            let skip = if target.spec().uses_config_skill_registry
+            let skip = if Strategy::for_target(target) == Strategy::Registry
                 && state == SkillPlacementState::Registered
             {
                 Some("Registered catalog path is already current")
@@ -357,7 +391,16 @@ pub fn preview_skill_update<P: AsRef<Path>>(
                 None
             };
             if let Some(reason) = skip {
-                plans.push(serde_json::json!({"skill": skill.name, "target": target, "action": "skip", "reason": reason, "blocked": false}));
+                plans.push(TargetPlan {
+                    skill: skill.name.clone(),
+                    target,
+                    mode: None,
+                    change: Change::Skip {
+                        action: Action::Skip,
+                        reason,
+                        blocked: false,
+                    },
+                });
                 continue;
             }
             let mode = placement.unwrap_or_else(|| {
@@ -370,19 +413,13 @@ pub fn preview_skill_update<P: AsRef<Path>>(
                     default_placement_mode(root)
                 }
             });
-            let preview = preview_skill_add(root, &skill.name, &[target], Some(mode), force)?;
-            let mut plan = preview["targets"][0].clone();
-            plan["mode"] = serde_json::json!(if mode == SkillPlacementMode::Copy {
-                "copy"
-            } else {
-                "link"
-            });
+            validate_skill_name(&skill.name)?;
+            let mut plan = plan_target(root, &skill.name, target, mode, force)?;
+            plan.mode = Some(mode);
             plans.push(plan);
         }
     }
-    Ok(
-        serde_json::json!({"resource": "skill", "operation": "update", "dryRun": true, "blocked": plans.iter().any(|p| p["blocked"] == true), "targets": plans}),
-    )
+    Ok(SkillPlan::new("update", plans))
 }
 
 pub fn skill_update_with_placement<P: AsRef<Path>>(
@@ -393,26 +430,16 @@ pub fn skill_update_with_placement<P: AsRef<Path>>(
     placement: Option<SkillPlacementMode>,
 ) -> anyhow::Result<SkillUpdateResult> {
     let root = project_root.as_ref();
-    let preview = preview_skill_update(root, skill_name_filter, targets, force, placement)?;
+    let preview = plan_skill_update(root, skill_name_filter, targets, force, placement)?;
     reject_skill_conflicts(&preview)?;
     let mut result = SkillUpdateResult::default();
-    for plan in preview["targets"]
-        .as_array()
-        .context("Invalid skill update plan")?
-    {
-        let name = plan["skill"]
-            .as_str()
-            .context("Missing skill in update plan")?;
-        let target: TargetName = serde_json::from_value(plan["target"].clone())?;
-        let action = plan["action"].as_str().unwrap_or("skip");
-        let updated = action != "skip" && action != "unchanged";
-        if action != "skip" {
-            let mode = if plan["mode"] == "copy" {
-                SkillPlacementMode::Copy
-            } else {
-                SkillPlacementMode::Link
-            };
-            if let Err(error) = skill_add_with_options(root, name, &[target], Some(mode), force) {
+    for plan in preview.targets {
+        let name = &plan.skill;
+        let target = plan.target;
+        let action = plan.action();
+        let updated = !matches!(action, Action::Skip | Action::Unchanged);
+        if action != Action::Skip {
+            if let Err(error) = skill_add_with_options(root, name, &[target], plan.mode, force) {
                 anyhow::bail!(
                     "Skill update failed for {target}/{name}: {error:#}. Completed updates: {}",
                     result
@@ -434,14 +461,12 @@ pub fn skill_update_with_placement<P: AsRef<Path>>(
             skill_name: name.into(),
             target,
             updated,
-            reason: plan["reason"]
-                .as_str()
-                .unwrap_or(if updated {
-                    "Updated; previous copy retained in local backups"
-                } else {
-                    "Already current"
-                })
-                .into(),
+            reason: match plan.change {
+                Change::Skip { reason, .. } => reason,
+                _ if updated => "Updated; previous copy retained in local backups",
+                _ => "Already current",
+            }
+            .into(),
         });
     }
     Ok(result)
@@ -457,7 +482,7 @@ pub fn skill_link<P: AsRef<Path>>(
     let src = source_path
         .as_ref()
         .canonicalize()
-        .context("Source directory does not exist")?;
+        .context(ErrorCode::NotFound.says("Source directory does not exist"))?;
     if !src.is_dir() {
         anyhow::bail!("Source path is not a directory: {}", src.display());
     }
@@ -478,19 +503,24 @@ pub fn skill_link<P: AsRef<Path>>(
         anyhow::bail!("No SKILL.md found in {}", src.display());
     }
 
+    let distribute = || -> anyhow::Result<()> {
+        let Some(targets) = distribute_targets else {
+            return Ok(());
+        };
+        let root = if allow_home {
+            home_dir()
+        } else {
+            crate::paths::discover_project(&std::env::current_dir()?)?
+        };
+        skill_add(&root, &skill_id, targets, None)
+    };
+
     let catalog_skills_dir = get_catalog_skills_dir();
     fs::create_dir_all(&catalog_skills_dir)?;
 
     let dest = catalog_skills_dir.join(&skill_id);
     if dest.canonicalize().ok().as_ref() == Some(&src) {
-        if let Some(targets) = distribute_targets {
-            let root = if allow_home {
-                home_dir()
-            } else {
-                crate::paths::discover_project(&std::env::current_dir()?)?
-            };
-            skill_add(&root, &skill_id, targets, None)?;
-        }
+        distribute()?;
         return Ok(skill_id);
     }
     if src.starts_with(&dest) {
@@ -507,21 +537,9 @@ pub fn skill_link<P: AsRef<Path>>(
         }
     }
 
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&src, &dest)?;
-    #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(&src, &dest)?;
+    crate::core::placement::create_dir_link(&src, &dest)?;
 
-    // If distribute targets are specified, immediately add to targets (Proposal 2)
-    if let Some(targets) = distribute_targets {
-        let root = if allow_home {
-            home_dir()
-        } else {
-            crate::paths::discover_project(&std::env::current_dir()?)?
-        };
-        skill_add(&root, &skill_id, targets, None)?;
-    }
-
+    distribute()?;
     Ok(skill_id)
 }
 
@@ -557,11 +575,15 @@ pub fn skill_rename<P: AsRef<Path>>(
     validate_skill_name(old_name)?;
     validate_skill_name(new_name)?;
     let root = project_root.as_ref();
-    let old_cat = get_catalog_skill_dir(old_name);
-    let new_cat = get_catalog_skill_dir(new_name);
     let _lock = FileLock::acquire(&get_catalog_skills_dir().join(".rename.lock"))?;
-    fs::symlink_metadata(&old_cat).context("Skill does not exist in catalog")?;
-    if fs::symlink_metadata(&new_cat).is_ok() {
+    let Rename {
+        from: old_cat,
+        to: new_cat,
+        blocked,
+    } = Rename::catalog(old_name, new_name);
+    fs::symlink_metadata(&old_cat)
+        .context(ErrorCode::NotFound.says("Skill does not exist in catalog"))?;
+    if blocked {
         anyhow::bail!("Skill {new_name} already exists in catalog");
     }
     let source = new_source_path
@@ -580,16 +602,18 @@ pub fn skill_rename<P: AsRef<Path>>(
     let mut placements = Vec::new();
     let mut grok = Vec::new();
     for &target in targets {
-        let old = get_skill_path(root, target, old_name);
-        let new = get_skill_path(root, target, new_name);
-        if fs::symlink_metadata(&new).is_ok() {
+        let Rename {
+            from: old,
+            to: new,
+            blocked,
+        } = Rename::provider(root, target, old_name, new_name);
+        if blocked {
             anyhow::bail!("Destination exists: {}", new.display());
         }
         if let Ok(meta) = fs::symlink_metadata(&old) {
             placements.push((old, new, meta.file_type().is_symlink()));
         }
-        if target.spec().uses_config_skill_registry {
-            let path = get_agent_mcp_config_path(root, target);
+        if let Some(path) = registry_path(root, target) {
             if crate::adapters::grok::is_skill_path_registered(
                 &path,
                 &get_catalog_skills_dir().display().to_string(),
@@ -601,8 +625,9 @@ pub fn skill_rename<P: AsRef<Path>>(
             }
         }
     }
-    let mut recovery =
-        crate::core::skill_history::SkillRenameState::prepare(root, old_name, new_name, targets)?;
+    let mut recovery = crate::core::skill::deployment::SkillRenameState::prepare(
+        root, old_name, new_name, targets,
+    )?;
     let staging = tempfile::tempdir_in(get_catalog_skills_dir())?;
     let backup = staging.path().join("catalog");
     fs::rename(&old_cat, &backup)?;

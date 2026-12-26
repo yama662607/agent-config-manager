@@ -1,4 +1,4 @@
-mod common;
+pub mod common;
 use common::*;
 use std::fs;
 
@@ -793,4 +793,135 @@ home_dir = "~/.codex-work"
     ] {
         assert!(f.home.join(path).is_file(), "missing {path}");
     }
+}
+
+#[test]
+fn search_matches_values_and_environment_names_but_not_schema_keys() {
+    let f = Fixture::new();
+    f.ok(&[
+        "-g",
+        "mcp",
+        "add",
+        "alpha",
+        "--command",
+        "Echo",
+        "--env",
+        "FIXTURE_REGION=tokyo",
+    ]);
+    f.ok(&["-g", "mcp", "add", "beta", "--command", "cat"]);
+    f.file(
+        "catalog/mcps-metadata.toml",
+        "[mcps.beta]\ncategory = \"storage\"\n",
+    );
+    let found = |query: &str| -> Vec<String> {
+        f.json(&["-g", "mcp", "list", "--search", query])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(found("ALPHA"), ["alpha"]);
+    assert_eq!(found("echo"), ["alpha"]);
+    assert_eq!(found("tokyo"), ["alpha"]);
+    assert_eq!(found("fixture_region"), ["alpha"]);
+    assert_eq!(found("storage"), ["beta"]);
+    for key in ["displayName", "recipe", "category", "\":"] {
+        assert!(found(key).is_empty(), "schema key {key} must not match");
+    }
+
+    f.file(
+        "home/.codex/skills/demo/SKILL.md",
+        "---\nname: demo\ndescription: Demonstration skill\n---\n",
+    );
+    let skills = |query: &str| {
+        f.json(&["--home", "skill", "list", "--search", query])["skills"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(skills("demo"), 1);
+    assert_eq!(skills("codex"), 1);
+    assert_eq!(skills("placement"), 0);
+}
+
+#[test]
+fn doctor_reports_comparisons_it_could_not_complete() {
+    let f = Fixture::new();
+    let healthy = f.json(&["--home", "-t", "codex", "doctor"]);
+    assert_eq!(healthy["has_errors"], false);
+
+    let doctor = || {
+        let output = f.run(&["--home", "-t", "codex", "doctor", "--json"]);
+        assert!(!output.status.success());
+        String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
+    };
+    f.file("source/plugin.json", r#"{"name":"moved"}"#);
+    let source = f.temp.path().join("source");
+    f.ok(&["plugin", "import", source.to_str().unwrap()]);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("absent", source.join("dangling")).unwrap();
+        assert!(doctor().contains("Could not compare plugins with their sources"));
+    }
+    f.file("catalog/plugins/broken/plugin.json", "{ not json");
+    assert!(doctor().contains("Could not compare MCP definitions with the catalog"));
+}
+
+#[test]
+fn imported_skill_names_follow_the_rule_used_by_every_other_skill_command() {
+    let f = Fixture::new();
+    let source = f.skill("valid");
+    for name in ["has space", "-leading", "trailing.", "日本語"] {
+        let error = f.fail(&[
+            "-g",
+            "skill",
+            "import",
+            source.to_str().unwrap(),
+            &format!("--as={name}"),
+        ]);
+        assert!(error.contains("Skill name"), "{name}: {error}");
+    }
+    assert!(!f.catalog.join("skills").exists());
+    // Entries created by earlier versions stay readable and removable.
+    f.file("catalog/skills/has space/SKILL.md", "---\nname: old\n---\n");
+    assert_eq!(f.json(&["-g", "skill", "list"])[0]["id"], "has space");
+    f.ok(&["-g", "skill", "remove", "has space"]);
+    assert!(!f.catalog.join("skills/has space").exists());
+}
+
+#[test]
+fn project_scope_survives_catalog_flag_on_a_nested_plugin_command() {
+    let f = Fixture::new();
+    // Explicit project discovery refuses to treat HOME itself as a project.
+    let out = f
+        .command()
+        .current_dir(&f.home)
+        .args(["--project", "plugin", "list", "--catalog"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "project discovery was skipped");
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("Use --home"));
+}
+
+#[test]
+fn mcp_queries_do_not_read_unrelated_skill_payloads() {
+    let f = Fixture::new();
+    f.ok(&["mcp", "add", "demo", "--command", "echo", "--catalog"]);
+    let path = f.file("catalog/skills/invalid/SKILL.md", "");
+    fs::write(&path, [0xff]).unwrap();
+    let catalog = f.catalog.join("catalog.toml");
+    let before = fs::read(&catalog).unwrap();
+    assert_eq!(f.json(&["mcp", "list", "--catalog"])[0]["id"], "demo");
+    assert_eq!(
+        f.json(&["mcp", "show", "demo", "--catalog"])["recipe"]["command"],
+        "echo"
+    );
+    assert_eq!(f.json(&["mcp", "list"])["totalCount"], 0);
+    f.fail(&["skill", "list"]);
+    f.fail(&["status"]);
+    assert_eq!(fs::read(&path).unwrap(), [0xff]);
+    assert_eq!(fs::read(&catalog).unwrap(), before);
 }

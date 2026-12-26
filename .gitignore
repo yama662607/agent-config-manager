@@ -10,6 +10,12 @@ target/
 .codex/
 .gemini/
 .agents/
+# Track only this repository’s verification skill.
+!/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/verify/
 
 # npm publish scripts (development only)
 npm-*.exp

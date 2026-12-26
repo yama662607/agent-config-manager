@@ -25,11 +25,7 @@ impl App {
         match event.kind {
             ScrollUp | ScrollDown => {
                 let down = event.kind == ScrollDown;
-                if self.expanded
-                    && self.overlay.is_none()
-                    && !self.search_mode
-                    && self.pending_edit_targets.is_empty()
-                {
+                if self.browsing() && self.expanded() {
                     self.preview_scroll = if down {
                         self.preview_scroll.saturating_add(3)
                     } else {
@@ -48,13 +44,13 @@ impl App {
                     self.work.menu_index = *i;
                     return send(self, Enter);
                 }
-                if self.overlay.is_some() {
+                if self.overlay().is_some() {
                     if !inside(hits.popup) && hits.popup.width > 0 {
                         send(self, Esc);
                     }
                     return;
                 }
-                if self.search_mode || !self.pending_edit_targets.is_empty() {
+                if self.captures_text_or_choice() {
                     return;
                 }
                 if inside(hits.targets) {
@@ -62,15 +58,15 @@ impl App {
                     if i >= self.destinations().len() {
                         return;
                     }
-                    if !self.editing {
+                    if !self.editing() {
                         send(self, Right);
                     }
-                    if self.editing {
+                    if self.editing() {
                         self.target_index = i;
                         send(self, Char(' '));
                     }
                 } else if inside(hits.list) {
-                    if self.editing {
+                    if self.editing() {
                         return send(self, Left);
                     }
                     let index = hits.offset + usize::from(y - hits.list.y);
@@ -86,7 +82,7 @@ impl App {
                     self.select(index);
                     if let Some(col) = column {
                         send(self, Right);
-                        if self.editing {
+                        if self.editing() {
                             self.target_index = col;
                         }
                     } else if checkbox && self.active_tab == super::app::ActiveTab::Skills {

@@ -267,12 +267,21 @@ Provider `mcp list` and `skill list` JSON retain the status envelope (`servers`/
 
 Argument/runtime errors with `--json` produce one JSON document and a nonzero exit status. Multi-target mutations include per-target `results`, retain completed changes, and identify `retryTargets`; multi-resource operations can also identify `retryResources`. Inspect nested details when part of an operation succeeded. `--verbose` adds version, scope, targets, and catalog context to stderr while keeping stdout parseable. TUI actions report failures and partial success, and external-editor failures are surfaced.
 
+## Development and verification
+
+Use Bash, stable Rust with rustfmt and Clippy, Python 3 for the test fixtures, and Node.js with npm for packaging. CI runs the same full verification script as a local checkout.
+
 ```sh
-just check          # formatting, Clippy, Rust tests, package structure
-just build          # target/release/acm
-just dev --help
-just test-smoke     # build, pack, extract, and exercise the npm launcher
+scripts/dev.sh run --help
+scripts/dev.sh fmt
+scripts/verify.sh case environment_test fixture_restores_environment_after_unwinding
+scripts/verify.sh test --test migration_test invalid_skill_metadata
+scripts/verify.sh check     # formatting, Clippy, Rust tests, package and public checks
+scripts/verify.sh smoke     # build, stage, pack, extract and exercise the launcher
+scripts/verify.sh           # full CI sequence
 ```
+
+See `scripts/verify.sh --help` for test selections and the [verify skill](.agents/skills/verify/SKILL.md) for choosing regression cases.
 
 Tests use isolated homes/catalogs and mock provider executables; they do not change developer provider settings. Rust is the sole application runtime. The small JavaScript files under `bin/` and `scripts/` only launch or package native binaries.
 

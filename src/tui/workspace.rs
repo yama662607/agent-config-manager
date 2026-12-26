@@ -1,38 +1,32 @@
 use super::app::{ActiveTab, App, Overlay};
 use super::view::Filter;
-use crate::core::skill_history::tracked::{Action, Receipt, Review};
-use crate::paths::get_state_dir;
+use super::Outcome;
+use crate::core::operations::Batch;
+use crate::core::skill::{
+    batch,
+    deployment::tracked::{Action, Review},
+    history,
+};
+use crate::paths::get_tui_state_path;
 use crate::storage::{object_at, read_value, update_value};
-use crate::types::TargetName;
 use anyhow::{bail, Context};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Default)]
 pub(super) struct Workspace {
     pub matrix: bool,
     pub column: usize,
+    pub skill_content: Option<(String, String)>,
     pub descriptions: HashMap<String, String>,
     pub action: Action,
     pub plans: Vec<Review>,
-    pub sets: BTreeMap<String, BTreeSet<String>>,
+    pub sets: history::Sets,
     pub name: String,
     pub menu_index: usize,
-    pub log: Vec<Group>,
+    pub log: Vec<history::Group>,
     pub hits: super::mouse::Hits,
-}
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct Group {
-    pub time: String,
-    pub items: Vec<Receipt>,
-    #[serde(default)]
-    pub undone: bool,
-    #[serde(default)]
-    pub restored: Vec<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,29 +38,13 @@ struct Position {
     column: usize,
 }
 
-fn state() -> PathBuf {
-    get_state_dir().join("tui.json")
-}
-fn scope(app: &App) -> String {
-    app.project_root
-        .canonicalize()
-        .unwrap_or_else(|_| app.project_root.clone())
-        .display()
-        .to_string()
-}
-fn history() -> PathBuf {
-    get_state_dir().join("tui-history.json")
-}
-fn groups(v: &Value, key: &str) -> anyhow::Result<Vec<Group>> {
-    match v.get(key) {
-        None => Ok(vec![]),
-        Some(data) => Ok(serde_json::from_value(data.clone())?),
-    }
-}
-
 impl App {
     pub fn save_position(&self) -> anyhow::Result<()> {
-        let key = format!("{}|{:?}", scope(self), self.active_tab);
+        let key = format!(
+            "{}|{:?}",
+            history::scope(&self.project_root),
+            self.active_tab
+        );
         let name = self
             .rows()
             .get(self.index())
@@ -79,14 +57,18 @@ impl App {
             matrix: self.work.matrix,
             column: self.work.column,
         };
-        update_value(&state(), |v| {
+        update_value(&get_tui_state_path(), |v| {
             object_at(v, "views")?.insert(key, serde_json::to_value(pos)?);
             Ok(())
         })
     }
     pub fn restore_position(&mut self) -> anyhow::Result<()> {
-        let data = read_value(&state())?;
-        let key = format!("{}|{:?}", scope(self), self.active_tab);
+        let data = read_value(&get_tui_state_path())?;
+        let key = format!(
+            "{}|{:?}",
+            history::scope(&self.project_root),
+            self.active_tab
+        );
         if let Some(v) = data["views"].get(&key) {
             let pos: Position = serde_json::from_value(v.clone())?;
             self.search_query = pos.query;
@@ -110,18 +92,13 @@ impl App {
         let loaded = (|| -> anyhow::Result<()> {
             match panel {
                 Overlay::Sets | Overlay::Save => {
-                    self.work.sets = serde_json::from_value(
-                        read_value(&state())?
-                            .get("sets")
-                            .cloned()
-                            .unwrap_or(json!({})),
-                    )?;
+                    self.work.sets = history::sets()?;
                     if panel == Overlay::Save && self.marked.is_empty() {
                         bail!("Space で保存するスキルを選択してください");
                     }
                 }
                 Overlay::History | Overlay::Undo => {
-                    self.work.log = groups(&read_value(&history())?, &scope(self))?;
+                    self.work.log = history::load(&self.project_root)?;
                     if panel == Overlay::Undo && !self.work.log.iter().any(|g| !g.undone) {
                         bail!("取り消せる操作がありません");
                     }
@@ -131,7 +108,7 @@ impl App {
             Ok(())
         })();
         if let Err(e) = loaded {
-            self.status_message = Some(e.to_string());
+            self.outcome = Some(Outcome::failure(e.to_string()));
             return;
         }
         self.show(panel);
@@ -140,7 +117,7 @@ impl App {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == Esc || (ctrl && key.code == Char('g')) {
-            self.overlay = None;
+            self.mode.resume();
             return Ok(());
         }
         match panel {
@@ -172,7 +149,7 @@ impl App {
                     Down | Char('j' | 'n') => {
                         *index = (*index + 1).min(self.work.sets.len().saturating_sub(1))
                     }
-                    Char('q') => self.overlay = None,
+                    Char('q') => self.mode.resume(),
                     Enter | Char('d') => {
                         let Some((name, names)) = self.work.sets.iter().nth(*index) else {
                             return Ok(());
@@ -185,23 +162,26 @@ impl App {
                         let marks: BTreeSet<_> = self
                             .skills
                             .iter()
-                            .filter(|s| s.source == "catalog" && names.contains(&s.name))
+                            .filter(|s| {
+                                s.source == crate::types::ResourceSource::Catalog
+                                    && names.contains(&s.name)
+                            })
                             .map(|s| s.name.clone())
                             .collect();
                         let missing = names.len() - marks.len();
                         if marks.is_empty() {
                             bail!("現在のカタログには対象スキルがありません");
                         }
-                        self.overlay = None;
-                        self.status_message = Some(format!(
+                        self.mode.resume();
+                        self.outcome = Some(Outcome::notice(format!(
                             "{name}  {}件選択  未登録{}件",
                             marks.len(),
                             missing
-                        ));
+                        )));
                         self.marked = marks;
                         self.filter = Filter::All;
                         self.search_query.clear();
-                        self.expanded = false;
+                        self.mode = super::mode::Mode::Browse(super::mode::Pane::List);
                         let i = self
                             .skills
                             .iter()
@@ -219,89 +199,41 @@ impl App {
 
     pub(super) fn write_set(&mut self, delete: bool) -> anyhow::Result<()> {
         let name = self.work.name.trim();
-        let expected = self.work.sets.get(name).map(|s| json!(s));
-        update_value(&state(), |v| {
-            let sets = object_at(v, "sets")?;
-            if sets.get(name) != expected.as_ref() {
-                bail!("セットが変更されました。再度開いてください");
-            }
-            if delete {
-                sets.remove(name);
-            } else {
-                sets.insert(name.to_string(), json!(self.marked));
-            }
-            Ok(())
-        })?;
-        self.status_message = Some(format!(
+        history::write_set(
+            name,
+            self.work.sets.get(name),
+            (!delete).then_some(&self.marked),
+        )?;
+        self.outcome = Some(Outcome::notice(format!(
             "セット「{name}」を{}しました",
             if delete { "削除" } else { "保存" }
-        ));
-        self.overlay = None;
+        )));
+        self.mode.resume();
         Ok(())
     }
 
-    pub(super) fn record(&self, items: Vec<Receipt>) -> anyhow::Result<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let key = scope(self);
-        update_value(&history(), |v| {
-            let mut log = groups(v, &key)?;
-            log.insert(
-                0,
-                Group {
-                    time: chrono::Local::now().to_rfc3339(),
-                    items,
-                    undone: false,
-                    restored: vec![],
-                },
-            );
-            log.truncate(100);
-            v[key] = serde_json::to_value(log)?;
-            Ok(())
-        })
-    }
     pub(super) fn undo_latest(&mut self) -> anyhow::Result<()> {
-        let key = scope(self);
         let expected = self
             .work
             .log
             .iter()
             .find(|g| !g.undone)
             .context("履歴がありません")?;
-        let targets = self.destinations();
-        let mut results = vec![];
-        update_value(&history(), |v| {
-            let mut log = groups(v, &key)?;
-            let group = log
-                .iter_mut()
-                .find(|g| !g.undone)
-                .context("履歴が変更されました")?;
-            if json!(group) != json!(expected) {
-                bail!("履歴が変更されました。再確認してください");
-            }
-            for (i, item) in group.items.iter().enumerate().rev() {
-                if group.restored.contains(&i) {
-                    continue;
-                }
-                let target = targets.iter().find(|t| t.to_string() == item.target);
-                let result = target
-                    .context("現在の配布先にありません")
-                    .and_then(|&t| item.undo(&self.project_root, t));
-                let info = match result {
-                    Ok(()) => {
-                        group.restored.push(i);
-                        "取り消しました".into()
-                    }
-                    Err(e) => format!("失敗  {e:#}"),
-                };
-                results.push(format!("{}  {}  {info}", item.name, item.target));
-            }
-            group.undone = group.restored.len() == group.items.len();
-            v[key] = serde_json::to_value(log)?;
-            Ok(())
-        })?;
-        self.status_message = Some(results.join("; "));
+        let results = history::undo_latest(&self.project_root, expected, &self.destinations())?;
+        let failed = results.iter().any(|item| item.result.is_err());
+        let mut results = results.into_iter().map(|item| {
+            let info = match item.result {
+                Ok(()) => "取り消しました".into(),
+                Err(e) => format!("失敗  {e:#}"),
+            };
+            format!("{}  {}  {info}", item.name, item.target)
+        });
+        let mut outcome = Outcome::notice(results.next().unwrap_or_default());
+        outcome.failed = failed;
+        for line in results {
+            outcome.add(line);
+        }
+        self.outcome = Some(outcome);
         self.refresh_after_action();
         Ok(())
     }
@@ -311,53 +243,26 @@ impl App {
         } else {
             self.destinations()
         };
-        let batch = !self.marked.is_empty();
-        let selected = self
-            .filtered_skills()
-            .get(self.selected_skill_index)
-            .map(|s| s.name.clone());
-        let mut plans = vec![];
-        for target in targets {
-            for skill in &self.skills {
-                let included = if batch {
-                    self.marked.contains(&skill.name)
-                } else {
-                    Some(&skill.name) == selected.as_ref()
-                };
-                if !included {
-                    continue;
-                }
-                let installed = skill.targets.contains(&target);
-                let action = match panel {
-                    Overlay::Remove => Action::Remove,
-                    Overlay::Update => Action::Update,
-                    _ if batch => self.work.action,
-                    _ if installed => Action::Remove,
-                    _ => Action::Add,
-                };
-                if !Self::eligible(skill, target, action) {
-                    if !batch
-                        && action == Action::Update
-                        && target.spec().uses_config_skill_registry
-                    {
-                        let check = Review::new(&self.project_root, target, &skill.name, action);
-                        if check.error.is_some() {
-                            plans.push(check);
-                        }
-                    }
-                    continue;
-                }
-                plans.push(Review::new(&self.project_root, target, &skill.name, action));
-            }
-        }
-        self.work.plans = plans;
+        let requested = match panel {
+            Overlay::Remove => Some(Action::Remove),
+            Overlay::Update => Some(Action::Update),
+            _ if !self.marked.is_empty() => Some(self.work.action),
+            _ => None,
+        };
+        self.work.plans = batch::prepare(
+            &self.project_root,
+            &targets,
+            &self.skills,
+            self.selected_skill().map(|s| s.name.as_str()),
+            &self.marked,
+            requested,
+        );
     }
 
     pub(super) fn commit_skills(&mut self) {
-        let mut receipts = vec![];
+        let applied = batch::apply(&self.project_root, &self.work.plans, &self.marked);
         let mut retry = BTreeSet::new();
-        let mut failed = BTreeSet::new();
-        let mut results = vec![];
+        let mut results = Batch::<String>::default();
         let batch = !self.marked.is_empty();
         let action = self
             .work
@@ -367,72 +272,45 @@ impl App {
             .unwrap_or_default();
         let mut successes = 0;
         let mut failures = 0;
-        for plan in &self.work.plans {
-            let label = self.target_label(plan.target);
-            let result = if plan.action == Action::Add && batch {
-                self.check_registry(plan.target)
-            } else {
-                Ok(())
-            }
-            .and_then(|_| plan.apply(&self.project_root, receipts.last()));
+        for (plan, result) in self.work.plans.iter().zip(applied.results) {
             let detail = match result {
-                Ok(Some(r)) => {
-                    receipts.push(r);
+                Ok(true) => {
                     successes += 1;
-                    format!("{}しました", plan.action.label())
+                    Ok(Some(format!("{}しました", plan.action.label())))
                 }
-                Ok(None) => "変更なし".into(),
+                Ok(false) => Ok(Some("変更なし".into())),
                 Err(e) => {
                     failures += 1;
                     retry.insert(plan.name.clone());
-                    failed.insert(label.clone());
-                    format!("失敗 ({e:#})")
+                    Err(e)
                 }
             };
-            results.push(format!("{label}  {detail}  {}", plan.name));
+            results.push(Some(plan.target), &plan.name, detail);
         }
-        let count = results.len();
-        let summary = if count == 0 {
+        let summary = if results.results.is_empty() {
             "変更対象はありません".into()
-        } else if !failed.is_empty() {
+        } else if results.has_failures() {
             format!(
-                "失敗した処理  スキルの{}  {} {successes}件  失敗 {}件; 再試行の対象  {}",
+                "失敗した処理  スキルの{}  {} {successes}件  失敗 {}件",
                 action.label(),
                 action.label(),
-                failures,
-                failed.into_iter().collect::<Vec<_>>().join(", ")
+                failures
             )
         } else if batch {
             format!("一括操作  {successes}件{}しました。", action.label())
         } else {
             "スキルの変更結果".into()
         };
-        let saved = self.record(receipts);
+        let saved = history::record(&self.project_root, applied.receipts);
         self.leave_targets();
         self.marked = if batch { retry } else { BTreeSet::new() };
         self.work.plans.clear();
-        self.status_message = Some(format!("{summary}; {}", results.join("; ")));
+        let mut outcome =
+            Outcome::batch(summary, results, |target| self.target_label(target), true);
         if let Err(e) = saved {
-            self.status_message = Some(format!(
-                "履歴保存に失敗  {e}。操作結果は反映済みです; {}",
-                self.status_message.take().unwrap_or_default()
-            ));
+            outcome.prepend_error(format!("履歴保存に失敗  {e}。操作結果は反映済みです"));
         }
+        self.outcome = Some(outcome);
         self.refresh_after_action();
-    }
-
-    pub(super) fn eligible(
-        skill: &crate::types::SkillStatus,
-        t: TargetName,
-        action: Action,
-    ) -> bool {
-        match action {
-            Action::Add => !skill.targets.contains(&t),
-            Action::Remove => skill.targets.contains(&t),
-            Action::Update => matches!(
-                skill.placement.get(&t),
-                Some(crate::types::SkillPlacementState::CopyStale)
-            ),
-        }
     }
 }

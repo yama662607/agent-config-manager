@@ -4,7 +4,6 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 static SKILL_NAME_RE: OnceLock<Regex> = OnceLock::new();
-static FRONTMATTER_RE: OnceLock<Regex> = OnceLock::new();
 
 /// Validate a skill name to prevent path traversal and shell issues
 pub fn validate_skill_name(name: &str) -> anyhow::Result<()> {
@@ -80,12 +79,9 @@ pub fn validate_skill_directory<P: AsRef<Path>>(
 pub fn validate_skill_content(content: &str, expected_dir_name: &str) -> Vec<ValidationIssue> {
     let mut issues = Vec::new();
 
-    let re = FRONTMATTER_RE
-        .get_or_init(|| Regex::new(r"(?s)^---\r?\n(.*?)\r?\n---(?:\r?\n(.*))?$").unwrap());
-
-    let caps = match re.captures(content) {
-        Some(c) => c,
-        None => {
+    let block = match crate::catalog::store::split_frontmatter(content) {
+        Some(block) if block.well_formed => block,
+        _ => {
             issues.push(ValidationIssue {
                 severity: IssueSeverity::Error,
                 message: "Missing YAML Frontmatter (must start with '---' and end with '---')"
@@ -95,8 +91,7 @@ pub fn validate_skill_content(content: &str, expected_dir_name: &str) -> Vec<Val
         }
     };
 
-    let yaml_text = caps.get(1).map_or("", |m| m.as_str());
-    let parsed: Result<serde_yaml::Value, _> = serde_yaml::from_str(yaml_text);
+    let parsed: Result<serde_yaml::Value, _> = serde_yaml::from_str(&block.yaml);
 
     match parsed {
         Err(e) => {
@@ -142,25 +137,26 @@ pub fn validate_skill_content(content: &str, expected_dir_name: &str) -> Vec<Val
             if let Some(desc_val) = val.get("description") {
                 if let Some(desc) = desc_val.as_str() {
                     let trimmed = desc.trim();
+                    let length = trimmed.chars().count();
                     if trimmed.is_empty() {
                         issues.push(ValidationIssue {
                             severity: IssueSeverity::Error,
                             message: "'description' in frontmatter cannot be empty".to_string(),
                         });
-                    } else if trimmed.len() < 20 {
+                    } else if length < 20 {
                         issues.push(ValidationIssue {
                             severity: IssueSeverity::Warning,
                             message: format!(
                                 "Short description ({} chars). Recommended: 50-300 characters for agent discovery.",
-                                trimmed.len()
+                                length
                             ),
                         });
-                    } else if trimmed.len() > 500 {
+                    } else if length > 500 {
                         issues.push(ValidationIssue {
                             severity: IssueSeverity::Warning,
                             message: format!(
                                 "Long description ({} chars). Recommended: <= 500 characters.",
-                                trimmed.len()
+                                length
                             ),
                         });
                     }

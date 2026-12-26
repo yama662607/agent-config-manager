@@ -27,11 +27,7 @@ pub fn get_catalog_dir() -> PathBuf {
         }
     }
     if let Ok(config) = read_acm_config() {
-        if let Some(dir) = config
-            .get("catalog_dir")
-            .and_then(toml::Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(dir) = AcmConfig(&config).catalog_dir() {
             return absolute_path(dir);
         }
     }
@@ -40,6 +36,21 @@ pub fn get_catalog_dir() -> PathBuf {
 
 pub fn get_state_dir() -> PathBuf {
     home_dir().join(".acm")
+}
+
+/// Definitions of disabled MCP servers whose provider has no native disabled flag.
+pub fn get_disabled_mcps_dir() -> PathBuf {
+    get_state_dir().join("disabled-mcps")
+}
+
+/// Saved TUI views and skill sets
+pub fn get_tui_state_path() -> PathBuf {
+    get_state_dir().join("tui.json")
+}
+
+/// Undo history of skill changes made in the TUI
+pub fn get_tui_history_path() -> PathBuf {
+    get_state_dir().join("tui-history.json")
 }
 
 pub fn expand_home(value: &str) -> PathBuf {
@@ -61,6 +72,70 @@ pub fn absolute_path(value: &str) -> PathBuf {
     }
 }
 
+// Validate a setting when it is used. An explicit target must still bypass
+// malformed defaults, and discovery tolerates non-string entries in its roots.
+// Borrow the original values. Deserializing a parsed TOML table again
+// would turn datetime values into strings accepted as paths and commands.
+pub(crate) struct AcmConfig<'a>(pub &'a toml::Table);
+
+impl AcmConfig<'_> {
+    fn catalog_dir(&self) -> Option<&str> {
+        self.0
+            .get("catalog_dir")?
+            .as_str()
+            .filter(|s| !s.is_empty())
+    }
+
+    pub(crate) fn discovery_roots(&self) -> Option<impl Iterator<Item = &str>> {
+        Some(
+            self.0
+                .get("discovery_roots")?
+                .as_array()?
+                .iter()
+                .filter_map(toml::Value::as_str),
+        )
+    }
+
+    pub(crate) fn profiles(&self) -> Option<&toml::Value> {
+        self.0.get("profiles")
+    }
+
+    pub(crate) fn default_targets(&self) -> anyhow::Result<Vec<String>> {
+        use anyhow::Context;
+        let Some(value) = self.0.get("default_targets") else {
+            return Ok(Vec::new());
+        };
+        value
+            .as_array()
+            .context("default_targets must be an array")?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .context("default_targets must contain strings")
+            })
+            .collect()
+    }
+
+    pub(crate) fn provider_command(&self, target: TargetName) -> anyhow::Result<Option<PathBuf>> {
+        use anyhow::Context;
+
+        if let Some(commands) = self.0.get("provider_commands") {
+            let commands = commands
+                .as_table()
+                .context("provider_commands must be a table")?;
+            if let Some(path) = commands.get(target.provider().as_str()) {
+                let path = path
+                    .as_str()
+                    .filter(|p| !p.is_empty())
+                    .context("provider_commands values must be nonempty executable paths")?;
+                return Ok(Some(expand_home(path)));
+            }
+        }
+        Ok(None)
+    }
+}
+
 pub fn read_acm_config() -> anyhow::Result<toml::Table> {
     let path = get_state_dir().join("config.toml");
     match std::fs::read_to_string(&path) {
@@ -68,27 +143,6 @@ pub fn read_acm_config() -> anyhow::Result<toml::Table> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(toml::Table::new()),
         Err(e) => Err(e.into()),
     }
-}
-
-pub fn default_targets() -> anyhow::Result<Vec<TargetName>> {
-    let config = read_acm_config()?;
-    if let Some(value) = config.get("default_targets") {
-        let values = value
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("default_targets must be an array"))?;
-        if !values.is_empty() {
-            return values
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .ok_or_else(|| anyhow::anyhow!("default_targets must contain strings"))?
-                        .parse()
-                        .map_err(anyhow::Error::msg)
-                })
-                .collect();
-        }
-    }
-    Ok(TargetName::all().to_vec())
 }
 
 pub fn discover_project(start: &Path) -> anyhow::Result<PathBuf> {
@@ -167,11 +221,7 @@ pub fn get_catalog_plugin_dir(id: &str) -> PathBuf {
 }
 
 pub(crate) fn provider_home_env(target: TargetName) -> Option<&'static str> {
-    match target.provider() {
-        TargetName::Claude => Some("CLAUDE_CONFIG_DIR"),
-        TargetName::Codex => Some("CODEX_HOME"),
-        _ => None,
-    }
+    target.spec().relocatable_home.map(|home| home.env)
 }
 
 /// Read the inherited native home before provider commands change directory.
@@ -196,16 +246,14 @@ pub fn provider_home_override(target: TargetName) -> Option<PathBuf> {
 
 /// Resolve a provider-owned path under its home directory, respecting native overrides.
 pub fn provider_home_path(target: TargetName, relative: &str) -> PathBuf {
-    let prefix = match target {
-        TargetName::Claude => ".claude",
-        TargetName::Codex => ".codex",
-        _ => return home_dir().join(relative),
-    };
-    if let Some(dir) = provider_home_override(target) {
-        if target == TargetName::Claude && relative == ".claude.json" {
-            return dir.join(".claude.json");
+    if let (Some(home), Some(dir)) = (
+        target.spec().relocatable_home,
+        provider_home_override(target),
+    ) {
+        if relative == target.spec().home_mcp_config {
+            return home.mcp_config_in(&dir);
         }
-        if let Ok(suffix) = Path::new(relative).strip_prefix(prefix) {
+        if let Ok(suffix) = Path::new(relative).strip_prefix(home.default_dir) {
             return dir.join(suffix);
         }
     }
@@ -275,5 +323,55 @@ pub fn get_agent_mcp_config_path<P: AsRef<Path>>(project_root: P, target: Target
         provider_home_path(target, spec.home_mcp_config)
     } else {
         root.join(spec.project_mcp_config)
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn unrelated_settings_do_not_disable_valid_provider_commands() {
+        let config: toml::Table = toml::from_str(
+            r#"
+            default_targets = "invalid"
+            [provider_commands]
+            claude = "test-claude"
+            codex = false
+            [future]
+            introduced = 2026-01-01
+        "#,
+        )
+        .unwrap();
+        let settings = AcmConfig(&config);
+        assert_eq!(
+            settings.provider_command(TargetName::Claude).unwrap(),
+            Some(PathBuf::from("test-claude"))
+        );
+        assert!(settings.provider_command(TargetName::Codex).is_err());
+        assert!(settings
+            .provider_command(TargetName::Grok)
+            .unwrap()
+            .is_none());
+        assert!(crate::targets::configured_default_targets(&config).is_err());
+    }
+
+    #[test]
+    fn config_dates_do_not_turn_into_paths_or_commands() {
+        let config: toml::Table = toml::from_str(
+            r#"
+            default_targets = [2026-01-01]
+            catalog_dir = 2026-01-01
+            discovery_roots = [2026-01-01]
+            [provider_commands]
+            claude = 2026-01-01
+        "#,
+        )
+        .unwrap();
+        let settings = AcmConfig(&config);
+        assert!(settings.catalog_dir().is_none());
+        assert!(settings.discovery_roots().unwrap().next().is_none());
+        assert!(settings.provider_command(TargetName::Claude).is_err());
+        assert!(crate::targets::configured_default_targets(&config).is_err());
     }
 }

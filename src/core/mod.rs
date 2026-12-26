@@ -1,20 +1,18 @@
-pub mod change_preview;
 pub mod discovery;
 pub mod doctor;
+pub mod editor;
 pub mod mcp;
 pub mod operations;
+pub mod payload;
 pub mod placement;
 pub mod plugin;
 pub mod plugin_verification;
+pub mod process;
+pub mod provider_command;
 pub mod publish;
+pub mod redact;
 pub mod skill;
-pub mod skill_history;
+pub use skill::deployment as skill_history;
 pub mod skill_source;
 pub mod validate;
-
-pub use doctor::*;
-pub use mcp::*;
-pub use placement::*;
-pub use plugin::*;
-pub use skill::*;
-pub use validate::*;
+pub(crate) mod workspace;

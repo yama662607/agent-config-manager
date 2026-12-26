@@ -2,7 +2,8 @@ use crate::adapters::get_mcp_servers;
 use crate::catalog::store::get_mcp;
 use crate::core::mcp::catalog_recipe;
 use crate::core::plugin::{
-    catalog_plugin_ids, digest_plugin, parse_plugin_dir, plugin_import, plugin_metadata, MANIFESTS,
+    catalog_plugin_ids, digest_plugin, load_plugin_metadata, parse_plugin_dir, plugin_import,
+    MANIFESTS,
 };
 use crate::core::skill_source::import_skill;
 use crate::paths::{
@@ -172,16 +173,12 @@ pub fn discover_plugins(
 
 pub fn desktop_roots() -> Vec<(PathBuf, TargetName)> {
     if let Ok(config) = crate::paths::read_acm_config() {
-        if let Some(roots) = config
-            .get("discovery_roots")
-            .and_then(toml::Value::as_array)
-        {
+        let config = crate::paths::AcmConfig(&config);
+        if let Some(roots) = config.discovery_roots() {
             return roots
-                .iter()
-                .filter_map(toml::Value::as_str)
                 .map(|p| (crate::paths::expand_home(p), TargetName::Claude))
                 .collect();
-        }
+        };
     }
     let mut roots = Vec::new();
     for applications in [
@@ -314,11 +311,38 @@ pub fn scan_import(root: &Path, targets: &[TargetName], dry_run: bool) -> anyhow
     Ok(json!({"dryRun": dry_run, "imported": imported}))
 }
 
-pub fn plugin_drift() -> anyhow::Result<Value> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriftState {
+    Current,
+    Changed,
+    Missing,
+}
+
+impl DriftState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Changed => "changed",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// A catalog plugin compared with the directory it was imported from.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginDrift {
+    pub name: String,
+    pub state: DriftState,
+    pub source_path: PathBuf,
+}
+
+pub fn plugin_drift() -> anyhow::Result<Vec<PluginDrift>> {
     let mut drift = Vec::new();
     for id in catalog_plugin_ids()? {
-        let meta = plugin_metadata(&id)?;
-        if let Some(source) = meta.get("sourcePath").and_then(Value::as_str) {
+        let meta = load_plugin_metadata(&id)?;
+        if let Some(source) = meta.source.source_path.as_ref().and_then(Value::as_str) {
             let source = crate::paths::expand_home(source);
             let digest = if source.is_dir() {
                 Some(digest_plugin(&source)?)
@@ -326,16 +350,22 @@ pub fn plugin_drift() -> anyhow::Result<Value> {
                 None
             };
             let state = if digest.is_none() {
-                "missing"
-            } else if digest.as_deref() == meta.get("sourceDigest").and_then(Value::as_str) {
-                "current"
+                DriftState::Missing
+            } else if digest.as_deref()
+                == meta.source.source_digest.as_ref().and_then(Value::as_str)
+            {
+                DriftState::Current
             } else {
-                "changed"
+                DriftState::Changed
             };
-            drift.push(json!({"name": id, "state": state, "sourcePath": source}));
+            drift.push(PluginDrift {
+                name: id,
+                state,
+                source_path: source,
+            });
         }
     }
-    Ok(json!(drift))
+    Ok(drift)
 }
 
 pub fn source_origin(path: &Path) -> (Option<String>, Option<String>) {

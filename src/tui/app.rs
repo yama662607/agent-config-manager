@@ -1,16 +1,20 @@
+use super::mode::{Mode, Pane};
+use super::navigation::{Focus, Movement};
 use super::view::{Filter, Row};
-use crate::adapters::{get_mcp_servers, ServerInfo};
+use super::Outcome;
+use crate::adapters::ServerInfo;
 use crate::core::doctor::{run_doctor, CheckStatus, DiagnosticReport};
-use crate::core::mcp::{get_mcp_workspace_status, mcp_disable, mcp_enable};
-use crate::core::plugin::{get_plugin_workspace_status, plugin_install, plugin_remove};
-use crate::core::skill::get_skill_workspace_status;
-use crate::core::skill_history::tracked::Action;
+pub use crate::core::editor::run_external_editor;
+use crate::core::mcp::{mcp_native_identity, toggle_mcp};
+use crate::core::operations::Batch;
+use crate::core::plugin::{plugin_install, plugin_remove};
+use crate::core::skill::deployment::tracked::Action;
 use crate::paths::{
     get_agent_mcp_config_path, get_catalog_plugin_dir, get_catalog_skill_dir, get_skill_path,
     home_dir,
 };
-use crate::types::{McpRecipe, McpStatus, PluginStatus, SkillStatus, TargetName};
-use anyhow::{bail, Context};
+use crate::types::{McpStatus, PluginStatus, ResourceSource, SkillStatus, TargetName};
+use anyhow::Context;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -21,7 +25,6 @@ use ratatui::widgets::ListState;
 use ratatui::Terminal;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -29,6 +32,10 @@ pub enum ActiveTab {
     Mcp,
     Plugins,
     Doctor,
+}
+
+impl ActiveTab {
+    pub const ALL: [Self; 4] = [Self::Skills, Self::Mcp, Self::Plugins, Self::Doctor];
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -62,20 +69,39 @@ impl Overlay {
         )
     }
 }
+
+pub(super) struct Selection([ListState; ActiveTab::ALL.len()]);
+
+impl Default for Selection {
+    fn default() -> Self {
+        Self(ActiveTab::ALL.map(|_| {
+            let mut state = ListState::default();
+            state.select(Some(0));
+            state
+        }))
+    }
+}
+
+impl Selection {
+    pub fn state(&mut self, tab: ActiveTab) -> &mut ListState {
+        &mut self.0[tab as usize]
+    }
+    pub fn index(&self, tab: ActiveTab) -> usize {
+        self.0[tab as usize].selected().unwrap_or_default()
+    }
+}
+
 pub struct App {
     pub(super) work: super::workspace::Workspace,
     pub filter: Filter,
-    pub overlay: Option<Overlay>,
+    pub(super) mode: Mode,
+    pub(super) selection: Selection,
     pub overlay_scroll: u16,
     pub target_index: usize,
-    pub expanded: bool,
-    pub editing: bool,
     pub changes: Vec<TargetName>,
-    pub selected_check_index: usize,
-    pub check_list_state: ListState,
     pub page_size: usize,
     pub cursor: usize,
-    saved: [(String, Filter); 4],
+    saved: [(String, Filter); ActiveTab::ALL.len()],
     before_search: (String, usize),
     pub initial_project_root: PathBuf,
     pub project_root: PathBuf,
@@ -87,59 +113,41 @@ pub struct App {
     // Skills state
     pub(super) marked: std::collections::BTreeSet<String>,
     pub skills: Vec<SkillStatus>,
-    pub selected_skill_index: usize,
-    pub skill_list_state: ListState,
 
     // MCP state
     pub mcps: Vec<McpStatus>,
-    pub selected_mcp_index: usize,
-    pub mcp_list_state: ListState,
 
     // Plugin state
     pub plugins: Vec<PluginStatus>,
-    pub selected_plugin_index: usize,
-    pub plugin_list_state: ListState,
 
     // Doctor state
     pub doctor_report: Option<DiagnosticReport>,
 
     // Search / Filter
-    pub search_mode: bool,
     pub search_query: String,
 
     // Preview scroll
     pub preview_scroll: u16,
 
     // Status / Message
-    pub status_message: Option<String>,
+    pub outcome: Option<Outcome>,
 
     // Flag to trigger external editor
     pub pending_editor_file: Option<PathBuf>,
-    pub pending_edit_targets: Vec<TargetName>,
     pending_mcp_editor: Option<McpEditor>,
 }
 
 impl App {
     pub fn new(project_root: PathBuf, targets: Vec<TargetName>) -> Self {
         let is_home = crate::paths::is_home_scope(&project_root);
-        let mut skill_list_state = ListState::default();
-        skill_list_state.select(Some(0));
-        let mut mcp_list_state = ListState::default();
-        mcp_list_state.select(Some(0));
-        let mut plugin_list_state = ListState::default();
-        plugin_list_state.select(Some(0));
-
         let mut app = Self {
             work: Default::default(),
             filter: Filter::All,
-            overlay: None,
+            mode: Mode::Browse(Pane::List),
+            selection: Default::default(),
             overlay_scroll: 0,
             target_index: 0,
-            expanded: false,
-            editing: false,
             changes: Vec::new(),
-            selected_check_index: 0,
-            check_list_state: ListState::default(),
             page_size: 10,
             cursor: 0,
             saved: Default::default(),
@@ -152,39 +160,46 @@ impl App {
             running: true,
             marked: Default::default(),
             skills: Vec::new(),
-            selected_skill_index: 0,
-            skill_list_state,
             mcps: Vec::new(),
-            selected_mcp_index: 0,
-            mcp_list_state,
             plugins: Vec::new(),
-            selected_plugin_index: 0,
-            plugin_list_state,
             doctor_report: None,
-            search_mode: false,
             search_query: String::new(),
             preview_scroll: 0,
-            status_message: None,
+            outcome: None,
             pending_editor_file: None,
-            pending_edit_targets: Vec::new(),
             pending_mcp_editor: None,
         };
-        app.refresh();
+        app.reload();
         app
     }
 
-    pub fn refresh(&mut self) {
+    fn reload(&mut self) {
+        if let Err(error) = self.refresh() {
+            self.outcome = Some(Outcome::failure(error.to_string()));
+        }
+    }
+
+    pub fn refresh(&mut self) -> anyhow::Result<()> {
         let mut errors = Vec::new();
-        match get_skill_workspace_status(&self.project_root, &self.targets) {
+        let workspace =
+            crate::core::workspace::read(&self.project_root, &self.targets, &self.project_root);
+        match workspace.skills {
             Ok(status) => self.skills = status.skills,
             Err(error) => {
                 self.skills.clear();
                 errors.push(error.to_string());
             }
         }
-        self.work.descriptions = self
+        self.work.skill_content = None;
+        self.work.descriptions = workspace
+            .catalog_skills
+            .into_iter()
+            .map(|entry| (entry.id, entry.description))
+            .collect();
+        let inline: Vec<_> = self
             .skills
             .iter()
+            .filter(|skill| skill.source == ResourceSource::Inline)
             .filter_map(|s| {
                 let data = std::fs::read_to_string(self.skill_editor_path(&s.name)?).ok()?;
                 Some((
@@ -193,19 +208,20 @@ impl App {
                 ))
             })
             .collect();
+        self.work.descriptions.extend(inline);
         self.marked.retain(|name| {
             self.skills
                 .iter()
-                .any(|s| &s.name == name && s.source == "catalog")
+                .any(|s| &s.name == name && s.source == ResourceSource::Catalog)
         });
-        match get_mcp_workspace_status(&self.project_root, &self.targets) {
+        match workspace.mcps {
             Ok(status) => self.mcps = status.servers,
             Err(error) => {
                 self.mcps.clear();
                 errors.push(error.to_string());
             }
         }
-        match get_plugin_workspace_status(&self.project_root, &self.targets) {
+        match workspace.plugins {
             Ok(status) => self.plugins = status.plugins,
             Err(error) => {
                 self.plugins.clear();
@@ -221,23 +237,25 @@ impl App {
                 }
             }
         }
+        self.select(self.index());
         if !errors.is_empty() {
-            self.status_message = Some(crate::core::operations::redact_text(&format!(
+            anyhow::bail!(crate::core::redact::redact_text(&format!(
                 "Error: {}",
                 errors.join("; ")
             )));
         }
-        self.select(self.index());
+        Ok(())
     }
 
     pub fn toggle_scope(&mut self) {
         if self.is_home_scope && crate::paths::is_home_scope(&self.initial_project_root) {
-            self.status_message =
-                Some("ホームから起動しています。プロジェクト内で acm を起動してください。".into());
+            self.outcome = Some(Outcome::notice(
+                "ホームから起動しています。プロジェクト内で acm を起動してください。",
+            ));
             return;
         }
         if let Err(e) = self.save_position() {
-            self.status_message = Some(e.to_string());
+            self.outcome = Some(Outcome::failure(e.to_string()));
             return;
         }
         self.search_query.clear();
@@ -249,23 +267,20 @@ impl App {
         self.is_home_scope = !self.is_home_scope;
         if self.is_home_scope {
             self.project_root = home_dir();
-            self.status_message = Some("ホームの設定を表示中です。".to_string());
+            self.outcome = Some(Outcome::notice("ホームの設定を表示中です。"));
         } else {
             self.project_root = self.initial_project_root.clone();
-            self.status_message = Some(format!(
+            self.outcome = Some(Outcome::notice(format!(
                 "プロジェクトを表示中  {}",
                 self.project_root.display()
-            ));
+            )));
         }
-        self.selected_skill_index = 0;
-        self.selected_mcp_index = 0;
-        self.selected_plugin_index = 0;
-        self.selected_check_index = 0;
+        self.selection = Default::default();
         self.doctor_report = None;
         self.preview_scroll = 0;
-        self.refresh();
+        self.reload();
         if let Err(e) = self.restore_position() {
-            self.status_message = Some(e.to_string());
+            self.outcome = Some(Outcome::failure(e.to_string()));
         }
     }
 
@@ -307,18 +322,48 @@ impl App {
             .collect()
     }
 
+    pub(super) fn selected_mcp(&self) -> Option<&McpStatus> {
+        self.filtered_mcps().get(self.index()).copied()
+    }
+
+    pub(super) fn selected_skill(&self) -> Option<&SkillStatus> {
+        self.filtered_skills().get(self.index()).copied()
+    }
+
+    pub(super) fn selected_plugin(&self) -> Option<&PluginStatus> {
+        self.filtered_plugins().get(self.index()).copied()
+    }
+
     pub(super) fn select(&mut self, index: usize) {
         let count = self.rows().len();
         let index = index.min(count.saturating_sub(1));
-        let (selected, state) = match self.active_tab {
-            ActiveTab::Skills => (&mut self.selected_skill_index, &mut self.skill_list_state),
-            ActiveTab::Mcp => (&mut self.selected_mcp_index, &mut self.mcp_list_state),
-            ActiveTab::Plugins => (&mut self.selected_plugin_index, &mut self.plugin_list_state),
-            ActiveTab::Doctor => (&mut self.selected_check_index, &mut self.check_list_state),
-        };
-        *selected = index;
-        state.select((count > 0).then_some(index));
+        self.selection
+            .state(self.active_tab)
+            .select((count > 0).then_some(index));
+        if self.active_tab == ActiveTab::Skills {
+            self.load_skill_content();
+        }
         self.preview_scroll = 0;
+    }
+
+    fn load_skill_content(&mut self) {
+        let Some(skill) = self.selected_skill() else {
+            self.work.skill_content = None;
+            return;
+        };
+        if self
+            .work
+            .skill_content
+            .as_ref()
+            .is_some_and(|(id, _)| id == &skill.name)
+        {
+            return;
+        }
+        self.work.skill_content = self.skill_editor_path(&skill.name).map(|path| {
+            let text =
+                std::fs::read_to_string(path).unwrap_or_else(|e| format!("読み込み失敗  {e}"));
+            (skill.name.clone(), text)
+        });
     }
 
     pub fn nav_down(&mut self) {
@@ -340,16 +385,15 @@ impl App {
         }
         self.active_tab = tab;
         (self.search_query, self.filter) = std::mem::take(&mut self.saved[tab as usize]);
-        self.expanded = false;
+        self.mode = Mode::Browse(Pane::List);
         if tab == ActiveTab::Doctor {
-            self.refresh();
+            self.reload();
         }
         self.select(self.index());
     }
 
     fn start_search(&mut self) {
-        self.search_mode = true;
-        self.expanded = false;
+        self.mode = Mode::Search;
         self.before_search = (self.search_query.clone(), self.index());
         self.cursor = self.search_query.len();
     }
@@ -369,11 +413,11 @@ impl App {
         let mut changed = false;
         match key.code {
             Esc | Char('g') if ctrl || key.code == Esc => {
-                self.search_mode = false;
+                self.mode = Mode::Browse(Pane::List);
                 self.search_query = std::mem::take(&mut self.before_search.0);
                 self.select(self.before_search.1);
             }
-            Enter => self.search_mode = false,
+            Enter => self.mode = Mode::Browse(Pane::List),
             Home | Char('a') if ctrl || key.code == Home => self.cursor = 0,
             End | Char('e') if ctrl || key.code == End => self.cursor = text.len(),
             Left | Char('b') if ctrl || key.code == Left => self.cursor = prev,
@@ -429,7 +473,7 @@ impl App {
     }
 
     fn no_selection(&mut self) {
-        self.status_message = Some("選択できる項目がありません。".into());
+        self.outcome = Some(Outcome::notice("選択できる項目がありません。"));
     }
 
     fn perform_targets(
@@ -438,49 +482,41 @@ impl App {
         targets: &[TargetName],
         mut operation: impl FnMut(TargetName) -> anyhow::Result<String>,
     ) {
-        let mut results = Vec::new();
-        let mut failed = Vec::new();
+        let mut batch = Batch::<String>::default();
+        let shared = self.shares_project_files();
         let mut providers = std::collections::HashSet::new();
         for &target in targets {
-            if !crate::paths::is_home_scope(&self.project_root)
-                && matches!(self.active_tab, ActiveTab::Skills | ActiveTab::Mcp)
-                && !providers.insert(target.provider())
-            {
-                results.push(format!("{target}: プロジェクトで共有済み"));
-                continue;
-            }
-            let label = self.target_label(target);
-            match operation(target) {
-                Ok(detail) => results.push(format!("{label}  {detail}")),
-                Err(error) => {
-                    results.push(format!("{label}  失敗 ({error:#})"));
-                    failed.push(label);
-                }
-            }
+            let result = if shared && !providers.insert(target.provider()) {
+                Ok("プロジェクトで共有済み".to_owned())
+            } else {
+                operation(target)
+            };
+            batch.push(Some(target), action, result.map(Some));
         }
-        self.status_message = Some(if results.is_empty() {
+        let summary = if targets.is_empty() {
             format!("{action}  配布先がないため変更はありません。")
-        } else if failed.is_empty() {
-            format!("{action}; {}", results.join("; "))
+        } else if batch.has_failures() {
+            format!("失敗した処理  {action}")
         } else {
-            format!(
-                "失敗した処理  {action}; {}; 再試行の対象  {}",
-                results.join("; "),
-                failed.join(",")
-            )
-        });
+            action.to_owned()
+        };
+        self.outcome = Some(Outcome::batch(
+            summary,
+            batch,
+            |target| self.target_label(target),
+            false,
+        ));
         self.refresh_after_action();
     }
 
     pub(super) fn refresh_after_action(&mut self) {
-        // A refresh failure must not hide the action's failure or partial completion.
-        let action_message = self.status_message.take();
-        self.refresh();
-        self.status_message = match (action_message, self.status_message.take()) {
-            (Some(action), Some(refresh)) => Some(format!("{action}. Refresh: {refresh}")),
-            (action, refresh) => action.or(refresh),
+        if let Err(error) = self.refresh() {
+            if let Some(action) = self.outcome.as_mut() {
+                action.append_error(format!("Refresh: {error}"));
+            } else {
+                self.outcome = Some(Outcome::failure(error.to_string()));
+            }
         }
-        .map(|message| crate::core::operations::redact_text(&message));
     }
 
     fn apply_changes(&mut self, targets: &[TargetName]) {
@@ -488,59 +524,31 @@ impl App {
         match self.active_tab {
             ActiveTab::Skills => unreachable!(),
             ActiveTab::Mcp => {
-                let Some(mcp) = self
-                    .filtered_mcps()
-                    .get(self.selected_mcp_index)
-                    .cloned()
-                    .cloned()
-                else {
+                let Some(mcp) = self.selected_mcp().cloned() else {
                     return self.no_selection();
                 };
                 if mcp.plugin.is_some() {
-                    self.status_message = Some("This MCP is managed by a plugin; use the Plugins tab to change its installation".into());
+                    self.outcome = Some(Outcome::notice("This MCP is managed by a plugin; use the Plugins tab to change its installation"));
                     return;
                 }
                 self.perform_targets(
                     &format!("MCPの設定を変更  {}", mcp.name),
                     targets,
                     |target| {
-                        let state = mcp
-                            .state
-                            .get(&target)
-                            .map(String::as_str)
-                            .unwrap_or("missing");
-                        let disable = !matches!(state, "missing" | "disabled");
-                        if state == "missing" {
-                            crate::core::mcp::mcp_add(
-                                &root,
-                                &mcp.name,
-                                &[target],
-                                Some(&mcp.recipe),
-                            )?;
-                        } else {
-                            let (key, _) = mcp_native_identity(&root, &mcp, target)?;
-                            if disable {
-                                mcp_disable(&root, &key, &[target])?;
-                            } else {
-                                mcp_enable(&root, &key, &[target])?;
-                            }
-                        }
-                        Ok(if disable {
-                            "無効にしました"
-                        } else {
+                        let enabled = toggle_mcp(&root, &mcp, target)?;
+                        Ok(if !crate::paths::is_home_scope(&root) && !target.spec().supports_project_mcp {
+                            "設定ファイルを更新しました。この CLI はプロジェクト設定を読みません。--home を使ってください。"
+                        } else if enabled {
                             "有効にしました"
+                        } else {
+                            "無効にしました"
                         }
                         .into())
                     },
                 );
             }
             ActiveTab::Plugins => {
-                let Some(plugin) = self
-                    .filtered_plugins()
-                    .get(self.selected_plugin_index)
-                    .cloned()
-                    .cloned()
-                else {
+                let Some(plugin) = self.selected_plugin().cloned() else {
                     return self.no_selection();
                 };
                 self.perform_targets(
@@ -579,26 +587,22 @@ impl App {
         self.pending_mcp_editor = None;
         match self.active_tab {
             ActiveTab::Skills => {
-                let Some(skill) = self
-                    .filtered_skills()
-                    .get(self.selected_skill_index)
-                    .cloned()
-                else {
+                let Some(skill) = self.selected_skill() else {
                     return self.no_selection();
                 };
                 self.pending_editor_file = self.skill_editor_path(&skill.name);
                 if self.pending_editor_file.is_none() {
-                    self.status_message = Some(
-                        "Error: no editable SKILL.md in the catalog or configured targets".into(),
-                    );
+                    self.outcome = Some(Outcome::failure(
+                        "Error: no editable SKILL.md in the catalog or configured targets",
+                    ));
                 }
             }
             ActiveTab::Mcp => {
-                let Some(mcp) = self.filtered_mcps().get(self.selected_mcp_index).cloned() else {
+                let Some(mcp) = self.selected_mcp() else {
                     return self.no_selection();
                 };
                 if mcp.plugin.is_some() {
-                    self.status_message = Some("This MCP is managed by a plugin; edit the plugin source and update it from the Plugins tab".into());
+                    self.outcome = Some(Outcome::notice("This MCP is managed by a plugin; edit the plugin source and update it from the Plugins tab"));
                     return;
                 }
                 let targets: Vec<_> = self
@@ -609,23 +613,20 @@ impl App {
                     .collect();
                 match targets.as_slice() {
                     [] => {
-                        self.status_message =
-                            Some("No configured target contains this MCP; no changes made".into())
+                        self.outcome = Some(Outcome::failure(
+                            "No configured target contains this MCP; no changes made",
+                        ))
                     }
                     [target] => self.prepare_mcp_editor(*target),
                     _ => {
-                        self.status_message = None;
+                        self.outcome = None;
                         self.target_index = 0;
-                        self.pending_edit_targets = targets;
+                        self.mode = Mode::ChooseEditor(targets, self.mode.pane());
                     }
                 }
             }
             ActiveTab::Plugins => {
-                let Some(plugin) = self
-                    .filtered_plugins()
-                    .get(self.selected_plugin_index)
-                    .cloned()
-                else {
+                let Some(plugin) = self.selected_plugin() else {
                     return self.no_selection();
                 };
                 let dir = get_catalog_plugin_dir(&plugin.id);
@@ -643,7 +644,8 @@ impl App {
                     .map(|relative| dir.join(relative))
                     .find(|path| path.is_file());
                 if self.pending_editor_file.is_none() {
-                    self.status_message = Some("Error: no editable plugin manifest found".into());
+                    self.outcome =
+                        Some(Outcome::failure("Error: no editable plugin manifest found"));
                 }
             }
             ActiveTab::Doctor => {}
@@ -652,11 +654,7 @@ impl App {
 
     fn prepare_mcp_editor(&mut self, target: TargetName) {
         let result = (|| -> anyhow::Result<McpEditor> {
-            let mcp = self
-                .filtered_mcps()
-                .get(self.selected_mcp_index)
-                .cloned()
-                .context("No MCP selected")?;
+            let mcp = self.selected_mcp().context("No MCP selected")?;
             let (key, original) = mcp_native_identity(&self.project_root, mcp, target)?;
             let mut file = tempfile::Builder::new()
                 .prefix("acm-mcp-")
@@ -678,12 +676,12 @@ impl App {
         match result {
             Ok(editor) => {
                 self.pending_editor_file = Some(editor.file.path().to_path_buf());
-                self.status_message = Some(format!("Editing MCP recipe for {target}; validated changes will be applied through the provider adapter"));
+                self.outcome = Some(Outcome::notice(format!("Editing MCP recipe for {target}; validated changes will be applied through the provider adapter")));
                 self.pending_mcp_editor = Some(editor);
             }
             Err(error) => {
-                self.status_message = Some(crate::core::operations::redact_text(&format!(
-                    "Error opening MCP editor: {error:#}"
+                self.outcome = Some(Outcome::failure(crate::core::redact::redact_text(
+                    &format!("Error opening MCP editor: {error:#}"),
                 )))
             }
         }
@@ -699,9 +697,9 @@ impl App {
                 Ok(format!("Editor closed successfully: {}", file.display()))
             }
         });
-        self.status_message = Some(match result {
-            Ok(message) => message,
-            Err(error) => format!("Error editing: {error:#}"),
+        self.outcome = Some(match result {
+            Ok(message) => Outcome::notice(message),
+            Err(error) => Outcome::failure(format!("Error editing: {error:#}")),
         });
         self.refresh_after_action();
     }
@@ -710,17 +708,12 @@ impl App {
         let root = self.project_root.clone();
         let targets = self.targets.clone();
         if self.active_tab == ActiveTab::Plugins {
-            let Some(plugin) = self
-                .filtered_plugins()
-                .get(self.selected_plugin_index)
-                .cloned()
-                .cloned()
-            else {
+            let Some(plugin) = self.selected_plugin().cloned() else {
                 return self.no_selection();
             };
-            self.status_message = Some(match crate::core::plugin::plugin_update(&root, &plugin.id, &targets) {
-                    Ok(result) => format!("Plugin {}: {}", plugin.id, result.message),
-                    Err(error) => format!("プラグイン {} の更新に失敗しました。一部は反映済みの可能性があります。{error:#}", plugin.id),
+            self.outcome = Some(match crate::core::plugin::plugin_update(&root, &plugin.id, &targets) {
+                    Ok(result) => Outcome::notice(format!("Plugin {}: {}", plugin.id, result.message)),
+                    Err(error) => Outcome::failure(format!("プラグイン {} の更新に失敗しました。一部は反映済みの可能性があります。{error:#}", plugin.id)),
                 });
             self.refresh_after_action();
         }
@@ -730,12 +723,7 @@ impl App {
         let root = self.project_root.clone();
         let targets = self.targets.clone();
         if self.active_tab == ActiveTab::Plugins {
-            let Some(plugin) = self
-                .filtered_plugins()
-                .get(self.selected_plugin_index)
-                .cloned()
-                .cloned()
-            else {
+            let Some(plugin) = self.selected_plugin().cloned() else {
                 return self.no_selection();
             };
             self.perform_targets(
@@ -759,42 +747,45 @@ impl App {
                         matches!(check.status, CheckStatus::Error | CheckStatus::Warning)
                     })
                     .count();
-                self.status_message = Some(format!(
-                    "修復済み {}件; 残っている警告・エラー {}件",
-                    report.fixed_count, remaining
-                ));
+                let mut outcome = Outcome::notice(format!("修復済み {}件", report.fixed_count));
+                outcome.add(format!("残っている警告・エラー {remaining}件"));
+                self.outcome = Some(outcome);
                 self.refresh_after_action();
                 self.doctor_report = Some(report);
+                self.select(self.index());
             }
             Err(error) => {
-                self.status_message = Some(format!(
+                self.outcome = Some(Outcome::failure(format!(
                     "修復に失敗しました。一部は反映済みの可能性があります。{error:#}"
-                ));
+                )));
                 self.refresh_after_action();
             }
         }
     }
 
-    // Project skills and MCP settings are shared by profiles of the same provider.
+    /// Project skills and MCP settings are shared by profiles of the same provider.
+    pub(super) fn shares_project_files(&self) -> bool {
+        !self.is_home_scope && self.active_tab != ActiveTab::Plugins
+    }
+
     pub fn destinations(&self) -> Vec<TargetName> {
-        let mut seen = std::collections::HashSet::new();
-        self.targets
-            .iter()
-            .copied()
-            .filter(|t| {
-                self.is_home_scope
-                    || self.active_tab == ActiveTab::Plugins
-                    || seen.insert(t.provider())
-            })
-            .collect()
+        if self.shares_project_files() {
+            crate::targets::one_per_provider(&self.targets)
+        } else {
+            self.targets.clone()
+        }
+    }
+
+    pub(super) fn label_target(&self, t: TargetName) -> TargetName {
+        if self.shares_project_files() {
+            t.provider()
+        } else {
+            t
+        }
     }
 
     pub fn target_label(&self, t: TargetName) -> String {
-        if !self.is_home_scope && self.active_tab != ActiveTab::Plugins {
-            t.provider().display_name().into()
-        } else {
-            t.display_name().into()
-        }
+        self.label_target(t).display_name().into()
     }
 
     pub fn unavailable(&self, t: TargetName) -> bool {
@@ -807,21 +798,24 @@ impl App {
         match self.rows().get(self.index()) {
             None if self.marked.is_empty() => return self.no_selection(),
             Some(Row::Mcp(m)) if m.plugin.is_some() => {
-                self.status_message =
-                    Some("プラグインが管理しています。3 でプラグインを開いてください。".into());
+                self.outcome = Some(Outcome::notice(
+                    "プラグインが管理しています。3 でプラグインを開いてください。",
+                ));
                 return;
             }
             _ => {}
         }
         self.target_index = 0;
-        self.editing = true;
+        self.mode = Mode::Browse(Pane::Targets);
         self.preview_scroll = 0;
-        self.status_message = None;
+        self.outcome = None;
     }
 
     pub(super) fn leave_targets(&mut self) {
         self.work.action = Action::Add;
-        self.editing = false;
+        if self.editing() {
+            self.mode = Mode::Browse(Pane::List);
+        }
         self.changes.clear();
         self.target_index = 0;
         self.preview_scroll = 0;
@@ -832,22 +826,12 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let targets = self.destinations();
-        let last = targets.len().saturating_sub(1);
+        if let Some(movement) = Movement::decode(key, Focus::Targets) {
+            self.target_index =
+                movement.bounded(self.target_index, 5, targets.len().saturating_sub(1));
+            return;
+        }
         match (ctrl, alt, key.code) {
-            (_, _, Up) | (false, false, Char('k')) | (true, _, Char('p')) => {
-                self.target_index = self.target_index.saturating_sub(1)
-            }
-            (_, _, Down) | (false, false, Char('j')) | (true, _, Char('n')) => {
-                self.target_index = (self.target_index + 1).min(last)
-            }
-            (_, _, Home) | (true, _, Char('a')) | (_, true, Char('<')) => self.target_index = 0,
-            (_, _, End) | (true, _, Char('e')) | (_, true, Char('>')) => self.target_index = last,
-            (true, _, Char('v')) | (_, _, PageDown) => {
-                self.target_index = (self.target_index + 5).min(last)
-            }
-            (_, true, Char('v')) | (_, _, PageUp) => {
-                self.target_index = self.target_index.saturating_sub(5)
-            }
             (false, false, Char('a')) if !self.marked.is_empty() => {
                 self.mark_destinations(&targets)
             }
@@ -859,10 +843,10 @@ impl App {
                     return self.mark_destinations(&[t]);
                 }
                 if self.unavailable(t) {
-                    self.status_message = Some("この配布先はホームでのみ設定できます。".into());
+                    self.outcome = Some(Outcome::notice("この配布先はホームでのみ設定できます。"));
                     return;
                 }
-                self.status_message = None;
+                self.outcome = None;
                 if let Some(pos) = self.changes.iter().position(|&v| v == t) {
                     self.changes.remove(pos);
                 } else {
@@ -871,13 +855,14 @@ impl App {
             }
             (_, _, Enter) if !self.changes.is_empty() => self.show(Overlay::Apply),
             (_, _, Enter) => {
-                self.status_message =
-                    Some("変更はありません。Space でチェックを切り替えます。".into())
+                self.outcome = Some(Outcome::notice(
+                    "変更はありません。Space でチェックを切り替えます。",
+                ))
             }
             (_, _, Esc | Left) | (true, _, Char('b' | 'g')) | (false, false, Char('q')) => {
                 if self.changes.is_empty() {
                     self.leave_targets();
-                    self.status_message = None;
+                    self.outcome = None;
                 } else {
                     self.show(Overlay::Discard);
                 }
@@ -894,7 +879,7 @@ impl App {
             self.prepare_skills(panel);
         }
         self.overlay_scroll = 0;
-        self.overlay = Some(panel);
+        self.mode = Mode::Popup(panel, self.mode.pane());
     }
 
     fn handle_overlay(&mut self, panel: Overlay, key: KeyEvent) {
@@ -907,14 +892,19 @@ impl App {
         }
         if matches!(panel, Overlay::Save | Overlay::Sets) {
             if let Err(e) = self.local_key(panel, key) {
-                self.status_message = Some(format!("失敗  {e:#}"));
+                self.outcome = Some(Outcome::failure(format!("失敗  {e:#}")));
                 self.show(Overlay::Result);
             }
             return;
         }
+        if let Some(movement) = Movement::decode(key, Focus::Popup) {
+            self.overlay_scroll =
+                movement.bounded(self.overlay_scroll as usize, 5, u16::MAX as usize) as u16;
+            return;
+        }
         match (ctrl, alt, key.code) {
             (false, false, Char('y')) if panel.is_review() => {
-                self.overlay = None;
+                self.mode.resume();
                 match panel {
                     Overlay::Apply | Overlay::Remove | Overlay::Update
                         if self.active_tab == ActiveTab::Skills =>
@@ -928,7 +918,7 @@ impl App {
                             self.write_set(panel == Overlay::DeleteSet)
                         };
                         if let Err(e) = outcome {
-                            self.status_message = Some(format!("失敗  {e:#}"));
+                            self.outcome = Some(Outcome::failure(format!("失敗  {e:#}")));
                         }
                     }
                     Overlay::Apply => {
@@ -938,14 +928,11 @@ impl App {
                     }
                     Overlay::Discard => {
                         self.leave_targets();
-                        self.status_message = Some(
-                            if self.marked.is_empty() {
-                                "選択を取り消しました。設定は変わっていません。"
-                            } else {
-                                "配布先の選択だけを取り消しました。"
-                            }
-                            .into(),
-                        );
+                        self.outcome = Some(Outcome::notice(if self.marked.is_empty() {
+                            "選択を取り消しました。設定は変わっていません。"
+                        } else {
+                            "配布先の選択だけを取り消しました。"
+                        }));
                         return;
                     }
                     Overlay::Remove => self.delete_plugin(),
@@ -955,22 +942,8 @@ impl App {
                 }
                 self.show(Overlay::Result);
             }
-            (_, _, Down | Char('j' | 'J')) | (true, _, Char('n')) => {
-                self.overlay_scroll = self.overlay_scroll.saturating_add(1)
-            }
-            (_, _, Up | Char('k' | 'K')) | (true, _, Char('p')) => {
-                self.overlay_scroll = self.overlay_scroll.saturating_sub(1)
-            }
-            (_, _, PageDown) | (true, _, Char('v')) => {
-                self.overlay_scroll = self.overlay_scroll.saturating_add(5)
-            }
-            (_, _, PageUp) | (_, true, Char('v')) => {
-                self.overlay_scroll = self.overlay_scroll.saturating_sub(5)
-            }
-            (_, _, Home) | (true, _, Char('a')) => self.overlay_scroll = 0,
-            (_, _, End) | (true, _, Char('e')) => self.overlay_scroll = u16::MAX,
-            (_, _, Esc | Char('q' | '?' | 'n')) | (true, _, Char('g')) => self.overlay = None,
-            (_, _, Enter) if !panel.is_review() => self.overlay = None,
+            (_, _, Esc | Char('q' | '?' | 'n')) | (true, _, Char('g')) => self.mode.resume(),
+            (_, _, Enter) if !panel.is_review() => self.mode.resume(),
             _ => {}
         }
     }
@@ -995,76 +968,90 @@ impl App {
         {
             return;
         }
-        if let Some(panel) = self.overlay {
-            return self.handle_overlay(panel, key);
-        }
-        if self.editing {
-            return self.target_key(key);
-        }
         let cancel = key.code == Esc || (ctrl && key.code == Char('g'));
-        if !self.pending_edit_targets.is_empty() {
-            if cancel {
-                self.pending_edit_targets.clear();
-                self.status_message = Some("編集を取り消しました。".into());
-            } else if matches!(key.code, Up | Down) || (ctrl && matches!(key.code, Char('n' | 'p')))
-            {
-                let count = self.pending_edit_targets.len();
-                let forward = matches!(key.code, Down | Char('n'));
-                self.target_index =
-                    (self.target_index + if forward { 1 } else { count - 1 }) % count;
+        match self.mode {
+            Mode::Popup(panel, _) => return self.handle_overlay(panel, key),
+            Mode::Browse(Pane::Targets) => return self.target_key(key),
+            Mode::ChooseEditor(..) => return self.editor_key(key, cancel),
+            Mode::Search | Mode::Browse(_) => {}
+        }
+        if self.expanded() && ctrl && matches!(key.code, Char('n' | 'p')) {
+            self.preview_scroll = if key.code == Char('n') {
+                self.preview_scroll.saturating_add(1)
             } else {
-                let target = match key.code {
-                    Enter => self.pending_edit_targets.get(self.target_index).copied(),
-                    Char(c) if !ctrl && !alt => TargetName::from_tui_key(c),
-                    _ => None,
-                };
-                if let Some(target) = target {
-                    if self.pending_edit_targets.contains(&target) {
-                        self.pending_edit_targets.clear();
-                        self.prepare_mcp_editor(target);
-                    } else {
-                        self.status_message = Some(format!("{target} has no selected MCP in the configured targets; choose another target or Esc"));
-                    }
-                }
+                self.preview_scroll.saturating_sub(1)
+            };
+            return;
+        }
+        let focus = if self.search_mode() {
+            Focus::Search
+        } else {
+            Focus::List
+        };
+        if let Some(movement) = Movement::decode(key, focus) {
+            return match movement {
+                Movement::Next => self.nav_down(),
+                Movement::Previous => self.nav_up(),
+                _ => self.select(movement.bounded(self.index(), self.page_size, usize::MAX)),
+            };
+        }
+        if ctrl && matches!(key.code, Char('s' | 'r')) {
+            if !self.search_mode() {
+                self.start_search();
+            } else if key.code == Char('s') {
+                self.nav_down();
+            } else {
+                self.nav_up();
             }
             return;
         }
-        match (ctrl, alt, key.code) {
-            (true, _, Char('n' | 'p')) if self.expanded => {
-                self.preview_scroll = if key.code == Char('n') {
-                    self.preview_scroll.saturating_add(1)
-                } else {
-                    self.preview_scroll.saturating_sub(1)
-                };
-                return;
-            }
-            (_, _, Down) | (true, _, Char('n')) => return self.nav_down(),
-            (_, _, Up) | (true, _, Char('p')) => return self.nav_up(),
-            (true, _, Char('s' | 'r')) => {
-                if !self.search_mode {
-                    self.start_search();
-                } else if key.code == Char('s') {
-                    self.nav_down();
-                } else {
-                    self.nav_up();
-                }
-                return;
-            }
-            (true, _, Char('v')) => return self.select(self.index() + self.page_size),
-            (_, true, Char('v')) => {
-                return self.select(self.index().saturating_sub(self.page_size))
-            }
-            _ => {}
-        }
-        if self.search_mode {
+        if self.search_mode() {
             return self.edit_query(key);
         }
+        if cancel || ctrl || alt {
+            return self.shortcut(key, cancel);
+        }
+        self.list_key(key.code);
+    }
+
+    fn editor_key(&mut self, key: KeyEvent, cancel: bool) {
+        use KeyCode::*;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         if cancel {
-            if self.expanded {
-                self.expanded = false;
+            self.mode.resume();
+            self.outcome = Some(Outcome::notice("編集を取り消しました。"));
+        } else if matches!(key.code, Up | Down) || (ctrl && matches!(key.code, Char('n' | 'p'))) {
+            let count = self.pending_edit_targets().len();
+            let forward = matches!(key.code, Down | Char('n'));
+            self.target_index = (self.target_index + if forward { 1 } else { count - 1 }) % count;
+        } else {
+            let target = match key.code {
+                Enter => self.pending_edit_targets().get(self.target_index).copied(),
+                Char(c) if !ctrl && !alt => TargetName::from_tui_key(c),
+                _ => None,
+            };
+            if let Some(target) = target {
+                if self.pending_edit_targets().contains(&target) {
+                    self.mode.resume();
+                    self.prepare_mcp_editor(target);
+                } else {
+                    self.outcome = Some(Outcome::failure(format!("{target} has no selected MCP in the configured targets; choose another target or Esc")));
+                }
+            }
+        }
+    }
+
+    fn shortcut(&mut self, key: KeyEvent, cancel: bool) {
+        use KeyCode::*;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        if cancel {
+            if self.expanded() {
+                self.mode = Mode::Browse(Pane::List);
                 self.preview_scroll = 0;
-            } else if self.status_message.is_some() {
-                self.status_message = None;
+            } else if self.outcome.is_some() {
+                self.outcome = None;
             } else if !self.search_query.is_empty() || self.filter != Filter::All {
                 self.search_query.clear();
                 self.filter = Filter::All;
@@ -1074,58 +1061,59 @@ impl App {
             } else if key.code == Esc {
                 self.running = false;
             }
-            return;
-        }
-        if ctrl || alt {
+        } else {
             match (ctrl, alt, key.code) {
-                (true, _, Char('a')) | (_, true, Char('<')) => self.select(0),
-                (true, _, Char('e')) | (_, true, Char('>')) => self.select(usize::MAX),
                 (true, _, Char('b')) => {
-                    self.expanded = false;
+                    self.mode = Mode::Browse(Pane::List);
                     self.preview_scroll = 0;
                 }
                 (true, _, Char('f')) if self.active_tab == ActiveTab::Doctor => {
-                    self.expanded = true
+                    self.mode = Mode::Browse(Pane::Details)
                 }
                 (true, _, Char('f')) => {
-                    self.expanded = false;
+                    self.mode = Mode::Browse(Pane::List);
                     self.begin_targets();
                 }
                 (true, _, Char('l')) => {
-                    self.status_message = None;
-                    self.refresh();
+                    self.outcome = None;
+                    self.reload();
                 }
                 _ => {}
             }
-            return;
         }
+    }
+
+    fn toggle_details(&mut self) {
+        self.mode = Mode::Browse(if self.expanded() {
+            Pane::List
+        } else {
+            Pane::Details
+        });
+    }
+
+    fn list_key(&mut self, code: KeyCode) {
+        use KeyCode::*;
         let skills = self.active_tab == ActiveTab::Skills;
         let doctor = self.active_tab == ActiveTab::Doctor;
         let editable = matches!(self.active_tab, ActiveTab::Skills | ActiveTab::Plugins);
-        match key.code {
+        match code {
             Char('q') => self.running = false,
             Char('?') => self.show(Overlay::Help),
-            Char('!') if self.status_message.is_some() => self.show(Overlay::Result),
+            Char('!') if self.outcome.is_some() => self.show(Overlay::Result),
             Tab | BackTab | Char('1'..='4') => {
-                let idx = match key.code {
+                let count = ActiveTab::ALL.len();
+                let idx = match code {
                     Char(c) => c as usize - '1' as usize,
-                    BackTab => (self.active_tab as usize + 3) % 4,
-                    _ => (self.active_tab as usize + 1) % 4,
+                    BackTab => (self.active_tab as usize + count - 1) % count,
+                    _ => (self.active_tab as usize + 1) % count,
                 };
                 if let Err(e) = self.save_position() {
-                    self.status_message = Some(e.to_string());
+                    self.outcome = Some(Outcome::failure(e.to_string()));
                     return;
                 }
-                self.switch(
-                    [
-                        ActiveTab::Skills,
-                        ActiveTab::Mcp,
-                        ActiveTab::Plugins,
-                        ActiveTab::Doctor,
-                    ][idx],
-                );
+                self.switch(ActiveTab::ALL[idx]);
                 if let Err(e) = self.restore_position() {
-                    self.status_message = Some(e.to_string());
+                    self.outcome = Some(Outcome::failure(e.to_string()));
                 }
             }
             Char('H' | 'S') => self.toggle_scope(),
@@ -1134,23 +1122,19 @@ impl App {
                 self.filter = self.filter.next(doctor);
                 self.select(0);
             }
-            Char('j') => self.nav_down(),
-            Char('k') => self.nav_up(),
-            Home => self.select(0),
-            End => self.select(usize::MAX),
             Left => {
-                self.expanded = false;
+                self.mode = Mode::Browse(Pane::List);
                 self.preview_scroll = 0;
             }
             Right | Enter if doctor => {
-                self.expanded = !self.expanded;
+                self.toggle_details();
                 self.preview_scroll = 0;
             }
-            Char(' ' | 'a') if self.active_tab == ActiveTab::Skills && !self.expanded => {
-                self.mark_skills(key.code == Char('a'))
+            Char(' ' | 'a') if self.active_tab == ActiveTab::Skills && !self.expanded() => {
+                self.mark_skills(code == Char('a'))
             }
             Char('m') if skills => {
-                self.expanded = false;
+                self.mode = Mode::Browse(Pane::List);
                 self.work.matrix = !self.work.matrix;
             }
             Char('[') if skills && self.work.matrix => {
@@ -1169,8 +1153,8 @@ impl App {
             Char('h') if skills => self.local_menu(Overlay::History),
             Char('z') if skills => self.local_menu(Overlay::Undo),
             Char('d' | 'u') if !self.marked.is_empty() => {
-                self.expanded = false;
-                self.work.action = if key.code == Char('d') {
+                self.mode = Mode::Browse(Pane::List);
+                self.work.action = if code == Char('d') {
                     Action::Remove
                 } else {
                     Action::Update
@@ -1178,19 +1162,20 @@ impl App {
                 self.begin_targets();
             }
             Char('e') if !self.marked.is_empty() => {
-                self.status_message =
-                    Some("一括配布は → で配布先へ。個別編集は選択を外してください。".into());
+                self.outcome = Some(Outcome::notice(
+                    "一括配布は → で配布先へ。個別編集は選択を外してください。",
+                ));
             }
             Right | Enter | Char(' ') if !doctor => {
-                self.expanded = false;
+                self.mode = Mode::Browse(Pane::List);
                 self.begin_targets();
             }
             Char('i') => {
-                self.expanded = !self.expanded;
+                self.toggle_details();
                 self.preview_scroll = 0;
             }
             PageDown | Char('J') => {
-                self.expanded = true;
+                self.mode = Mode::Browse(Pane::Details);
                 self.preview_scroll = self.preview_scroll.saturating_add(5)
             }
             PageUp | Char('K') => self.preview_scroll = self.preview_scroll.saturating_sub(5),
@@ -1199,7 +1184,7 @@ impl App {
                 if self.rows().get(self.index()).is_none() {
                     self.no_selection();
                 } else {
-                    self.show(if key.code == Char('d') {
+                    self.show(if code == Char('d') {
                         Overlay::Remove
                     } else {
                         Overlay::Update
@@ -1221,20 +1206,7 @@ struct McpEditor {
 
 impl McpEditor {
     fn apply(self, root: &Path) -> anyhow::Result<String> {
-        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(self.file.path())?)
-            .context("Edited MCP recipe must be valid JSON; provider settings were not changed")?;
-        for field in value
-            .as_object()
-            .context("MCP recipe must be a JSON object")?
-            .keys()
-        {
-            if !["command", "args", "url", "cwd", "env", "transport"].contains(&field.as_str()) {
-                bail!("Unknown MCP recipe field: {field}; provider settings were not changed");
-            }
-        }
-        let recipe: McpRecipe = serde_json::from_value(value)
-            .context("Invalid MCP recipe; provider settings were not changed")?;
-        crate::adapters::validate_recipe(&recipe)?;
+        let recipe = crate::core::mcp::parse_edited_recipe(&std::fs::read(self.file.path())?)?;
         if self.original.recipe.as_ref() == Some(&recipe) {
             return Ok(format!("MCP {} on {} unchanged", self.key, self.target));
         }
@@ -1250,94 +1222,39 @@ impl McpEditor {
     }
 }
 
-fn mcp_native_identity(
-    root: &Path,
-    mcp: &McpStatus,
-    target: TargetName,
-) -> anyhow::Result<(String, ServerInfo)> {
-    let entries = crate::catalog::store::list_mcps()?;
-    let servers = get_mcp_servers(target, get_agent_mcp_config_path(root, target))?;
-    let mut matches = servers.into_iter().filter(|(name, info)| {
-        let canonical = info
-            .recipe
-            .as_ref()
-            .and_then(|recipe| crate::core::mcp::match_entry(&entries, name, recipe))
-            .map(|entry| entry.id.as_str())
-            .unwrap_or(name.as_str());
-        canonical == mcp.name
-    });
-    let selected = matches
-        .next()
-        .context("MCP definition no longer exists on this target; refresh and try again")?;
-    if matches.next().is_some() {
-        bail!("Multiple native MCP definitions match this item; resolve the ambiguity using the CLI first");
-    }
-    Ok(selected)
-}
-
-/// Run an external editor without a shell, preserving quoted program paths and arguments.
-pub fn run_external_editor(editor: &str, file: &Path) -> anyhow::Result<()> {
-    let args = editor_arguments(editor)?;
-    let status = Command::new(&args[0])
-        .args(&args[1..])
-        .arg(file)
-        .status()
-        .context("Could not start the configured editor")?;
-    if !status.success() {
-        bail!("Editor exited unsuccessfully ({status}); no MCP recipe changes were applied");
-    }
-    Ok(())
-}
-
-fn editor_arguments(editor: &str) -> anyhow::Result<Vec<String>> {
-    let mut args = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut escaped = false;
-    let mut started = false;
-    let mut chars = editor.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if escaped {
-            word.push(ch);
-            escaped = false;
-            started = true;
-        } else if ch == '\\'
-            && quote != Some('\'')
-            && chars
-                .peek()
-                .is_some_and(|next| matches!(next, '\\' | '\'' | '"') || next.is_whitespace())
-        {
-            escaped = true;
-            started = true;
-        } else if Some(ch) == quote {
-            quote = None;
-        } else if quote.is_none() && matches!(ch, '\'' | '"') {
-            quote = Some(ch);
-            started = true;
-        } else if quote.is_none() && ch.is_whitespace() {
-            if started {
-                args.push(std::mem::take(&mut word));
-                started = false;
-            }
-        } else {
-            word.push(ch);
-            started = true;
-        }
-    }
-    if escaped || quote.is_some() {
-        bail!("Invalid editor command: unterminated quote or escape");
-    }
-    if started {
-        args.push(word);
-    }
-    if args.first().is_none_or(|program| program.is_empty()) {
-        bail!("Configured editor command is empty");
-    }
-    Ok(args)
-}
-
 pub fn run_tui(project_root: &Path, targets: &[TargetName]) -> anyhow::Result<()> {
     run_tui_tab(project_root, targets, ActiveTab::Skills)
+}
+
+struct TerminalCleanup(bool);
+
+impl Drop for TerminalCleanup {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = leave_screen(&mut io::stdout());
+        }
+    }
+}
+
+fn leave_screen(out: &mut impl Write) -> io::Result<()> {
+    let raw = disable_raw_mode();
+    execute!(
+        out,
+        event::DisableMouseCapture,
+        event::DisableBracketedPaste,
+        LeaveAlternateScreen
+    )?;
+    raw
+}
+
+fn enter_screen(out: &mut impl Write) -> io::Result<()> {
+    enable_raw_mode()?;
+    execute!(
+        out,
+        EnterAlternateScreen,
+        event::EnableMouseCapture,
+        event::EnableBracketedPaste
+    )
 }
 
 pub fn run_tui_tab(
@@ -1347,57 +1264,27 @@ pub fn run_tui_tab(
 ) -> anyhow::Result<()> {
     let default_panic = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let _ = execute!(
-            io::stdout(),
-            event::DisableMouseCapture,
-            event::DisableBracketedPaste,
-            LeaveAlternateScreen
-        );
+        let _ = leave_screen(&mut io::stdout());
         default_panic(info);
     }));
 
-    enable_raw_mode()?;
-    struct TerminalCleanup;
-    impl Drop for TerminalCleanup {
-        fn drop(&mut self) {
-            let _ = disable_raw_mode();
-            let _ = execute!(
-                io::stdout(),
-                event::DisableMouseCapture,
-                event::DisableBracketedPaste,
-                LeaveAlternateScreen
-            );
-        }
-    }
-    let _cleanup = TerminalCleanup;
     let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        event::EnableMouseCapture,
-        event::EnableBracketedPaste
-    )?;
+    let mut cleanup = TerminalCleanup(true);
+    enter_screen(&mut stdout)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(project_root.to_path_buf(), targets.to_vec());
     app.switch(tab);
     if let Err(error) = app.restore_position() {
-        app.status_message = Some(format!("表示の復元に失敗  {error}"));
+        app.outcome = Some(Outcome::failure(format!("表示の復元に失敗  {error}")));
     }
 
     while app.running {
         terminal.draw(|f| crate::tui::ui::render(f, &mut app))?;
 
         if let Some(file_to_edit) = app.pending_editor_file.take() {
-            disable_raw_mode()?;
-            execute!(
-                terminal.backend_mut(),
-                event::DisableMouseCapture,
-                event::DisableBracketedPaste,
-                LeaveAlternateScreen
-            )?;
+            leave_screen(terminal.backend_mut())?;
             terminal.show_cursor()?;
 
             let editor_env = std::env::var("VISUAL")
@@ -1406,13 +1293,7 @@ pub fn run_tui_tab(
 
             let editor_result = run_external_editor(&editor_env, &file_to_edit);
 
-            enable_raw_mode()?;
-            execute!(
-                terminal.backend_mut(),
-                EnterAlternateScreen,
-                event::EnableMouseCapture,
-                event::EnableBracketedPaste
-            )?;
+            enter_screen(terminal.backend_mut())?;
             terminal.hide_cursor()?;
             terminal.clear()?;
 
@@ -1423,7 +1304,7 @@ pub fn run_tui_tab(
         match event::read()? {
             Event::Key(key) => {
                 let size = terminal.size()?;
-                if size.width >= 32 && size.height >= 9 {
+                if super::fits_terminal(size.width, size.height) {
                     app.handle_key(key);
                 } else if key.code == KeyCode::Char('q')
                     || (key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1433,14 +1314,14 @@ pub fn run_tui_tab(
                 }
             }
             Event::Mouse(mouse) => app.handle_mouse(mouse),
-            Event::Paste(text) if app.overlay == Some(Overlay::Save) => {
+            Event::Paste(text) if app.overlay() == Some(Overlay::Save) => {
                 app.work.name.extend(
                     text.chars()
                         .filter(|c| !c.is_control())
                         .take(48usize.saturating_sub(app.work.name.chars().count())),
                 );
             }
-            Event::Paste(text) if app.search_mode => {
+            Event::Paste(text) if app.search_mode() => {
                 let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                 app.search_query.insert_str(app.cursor, &clean);
                 app.cursor += clean.len();
@@ -1450,13 +1331,8 @@ pub fn run_tui_tab(
         }
     }
 
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        event::DisableMouseCapture,
-        event::DisableBracketedPaste,
-        LeaveAlternateScreen
-    )?;
+    leave_screen(terminal.backend_mut())?;
     terminal.show_cursor()?;
+    cleanup.0 = false;
     app.save_position()
 }

@@ -1,4 +1,4 @@
-mod common;
+pub mod common;
 use common::*;
 use std::fs;
 #[test]
@@ -271,4 +271,160 @@ fn publication_handles_scoped_recipes_and_rejects_reserved_history() {
         .fail(&["catalog", "publish", "--to", destination.to_str().unwrap()])
         .contains("Invalid publication record"));
     assert!(destination.join(".git").is_dir());
+}
+
+fn codex_placement(f: &Fixture, id: &str) -> String {
+    let list = f.json(&["-t", "codex", "skill", "list"]);
+    let skills = list["skills"].as_array().unwrap();
+    let skill = skills.iter().find(|skill| skill["name"] == id).unwrap();
+    skill["placement"]["codex"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn finder_metadata_is_not_a_skill_change() {
+    let f = Fixture::new();
+    let source = f.skill("alpha");
+    let import = source.to_str().unwrap();
+    f.ok(&["-g", "skill", "import", import]);
+    f.ok(&["-t", "codex", "skill", "add", "alpha"]);
+    let copy = f.project.join(".codex/skills/alpha");
+    write(&copy.join("scripts/.DS_Store"), "finder");
+    write(&copy.join(".git/HEAD"), "ref: refs/heads/main");
+    assert_eq!(codex_placement(&f, "alpha"), "copy-current");
+    write(&source.join(".DS_Store"), "finder");
+    let preview = f.json(&["-g", "skill", "--dry-run", "import", import, "--force"]);
+    assert_eq!(
+        preview["targets"][0]["changes"],
+        serde_json::json!({"added": [], "modified": [], "removed": []})
+    );
+    write(&copy.join("SKILL.md"), "edited");
+    assert_eq!(codex_placement(&f, "alpha"), "copy-stale");
+
+    // A catalog directory that lost its SKILL.md is still what the copy came from.
+    fs::remove_file(f.catalog.join("skills/alpha/SKILL.md")).unwrap();
+    assert_eq!(codex_placement(&f, "alpha"), "copy-stale");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_names_a_skill_copy_that_cannot_be_read() {
+    let f = Fixture::new();
+    for id in ["alpha", "beta"] {
+        let source = f.skill(id);
+        f.ok(&["-g", "skill", "import", source.to_str().unwrap()]);
+        f.ok(&["-t", "codex", "skill", "add", id]);
+    }
+    let dangling = f.project.join(".codex/skills/alpha/dangling");
+    std::os::unix::fs::symlink("absent", dangling).unwrap();
+    assert_eq!(codex_placement(&f, "alpha"), "unlinked");
+    assert_eq!(codex_placement(&f, "beta"), "copy-current");
+    let output = f.run(&["-t", "codex", "doctor", "--json"]);
+    assert!(!output.status.success());
+    let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+    assert!(
+        text.contains("codex/alpha: cannot compare the copy with the catalog"),
+        "{text}"
+    );
+    assert!(!text.contains("codex/beta: cannot"), "{text}");
+}
+
+#[test]
+fn skill_metadata_edits_keep_unknown_fields_and_comments() {
+    let f = Fixture::new();
+    let source = f.skill("alpha");
+    f.ok(&["-g", "skill", "import", source.to_str().unwrap()]);
+    let path = f.catalog.join("skills-metadata.toml");
+    let before =
+        "[skills.alpha]\n# why it is here\nreviewed = 2026-01-02T03:04:05Z\nowner = \"docs\"\n";
+    write(&path, before);
+    f.ok(&["-g", "skill", "meta", "alpha", "--tags", "", "--pin"]);
+    let after = fs::read_to_string(&path).unwrap();
+    for line in before.lines().chain(["tags = []", "pinned = true"]) {
+        assert!(after.lines().any(|kept| kept == line), "{line}: {after}");
+    }
+
+    // Metadata of the wrong type stops an import before it replaces the skill.
+    let malformed = after.replace("pinned = true", "pinned = \"yes\"");
+    write(&path, &malformed);
+    write(&source.join("SKILL.md"), "replacement");
+    let output = f.run(&["-g", "skill", "import", source.to_str().unwrap(), "--force"]);
+    assert!(!output.status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), malformed);
+    assert_ne!(
+        fs::read_to_string(f.catalog.join("skills/alpha/SKILL.md")).unwrap(),
+        "replacement"
+    );
+}
+
+#[test]
+fn invalid_skill_metadata_preserves_the_existing_link() {
+    let f = Fixture::new();
+    let source = f.skill("alpha");
+    f.ok(&["-g", "skill", "link", source.to_str().unwrap()]);
+    let link = f.catalog.join("skills/alpha");
+    let original = fs::read_link(&link).unwrap();
+    let metadata = f.file(
+        "catalog/skills-metadata.toml",
+        "[skills.alpha]\npinned = 'yes'\n",
+    );
+    let replacement = f.skill("replacement");
+    let error = f.fail(&[
+        "-g",
+        "skill",
+        "link",
+        replacement.to_str().unwrap(),
+        "--as",
+        "alpha",
+    ]);
+    assert!(error.contains("metadata"), "{error}");
+    assert_eq!(fs::read_link(link).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(metadata).unwrap(),
+        "[skills.alpha]\npinned = 'yes'\n"
+    );
+}
+
+#[test]
+fn invalid_skill_metadata_stops_plugin_import_before_replacement() {
+    let f = Fixture::new();
+    let old = f.file("catalog/plugins/bundle/original", "keep");
+    f.file(
+        "catalog/skills-metadata.toml",
+        "[skills.beta]\npinned = 'yes'\n",
+    );
+    for name in ["alpha", "beta"] {
+        f.file(&format!("bundle/skills/{name}/SKILL.md"), "payload");
+    }
+    let source = f.temp.path().join("bundle");
+    let error = f.fail(&["plugin", "import", source.to_str().unwrap(), "--force"]);
+    assert!(error.contains("metadata"), "{error}");
+    assert_eq!(fs::read_to_string(old).unwrap(), "keep");
+    assert!(!f.catalog.join("plugins-metadata.toml").exists());
+    assert!(!f.catalog.join("skills").exists());
+}
+
+#[test]
+fn legacy_skill_migration_is_checked_before_adding_a_native_mcp() {
+    let f = Fixture::new();
+    let legacy = r#"{"skills":{"legacy":{"id":"legacy","addedAt":"2000"}}}"#;
+    let invalid = "[skills.legacy]\npinned = 'yes'\n";
+    let catalog = f.file("catalog/catalog.json", legacy);
+    let metadata = f.file("catalog/skills-metadata.toml", invalid);
+    let args = ["mcp", "add", "demo", "--command", "echo", "-t", "codex"];
+    let config = f.project.join(".codex/config.toml");
+    f.fail(&args);
+    assert!(
+        !config.exists(),
+        "native configuration changed before migration failed"
+    );
+    assert_eq!(fs::read_to_string(&catalog).unwrap(), legacy);
+    assert_eq!(fs::read_to_string(&metadata).unwrap(), invalid);
+    assert!(!f.catalog.join("catalog.toml").exists());
+    write(&metadata, "[skills.legacy]\npinned = true\n");
+    f.ok(&args);
+    assert_eq!(toml_file(&config)["mcp_servers"]["demo"]["command"], "echo");
+    assert_eq!(
+        toml_file(&metadata)["skills"]["legacy"]["installedAt"],
+        "2000"
+    );
 }

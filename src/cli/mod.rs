@@ -2,7 +2,8 @@ mod args;
 mod mcp;
 mod plugin;
 mod skill;
-use crate::core::operations::{error_code, redact_text, OperationFailure, OperationReport};
+use crate::core::operations::{collect_targets, Envelope};
+use crate::error::ErrorCode;
 use crate::paths::*;
 use crate::types::TargetName;
 use anyhow::{bail, Context};
@@ -13,45 +14,84 @@ use std::cell::RefCell;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum ProviderScope {
+    Default,
+    Home,
+    Project,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Scope {
+    Provider(ProviderScope),
+    Catalog(ProviderScope),
+}
+
+impl Scope {
+    fn resolve(cli: &Cli) -> Self {
+        // Global flags on different subcommand levels can coexist. Catalog
+        // operations still need their original root for links and native state.
+        let root = if cli.home {
+            ProviderScope::Home
+        } else if cli.project {
+            ProviderScope::Project
+        } else {
+            ProviderScope::Default
+        };
+        if cli.catalog || matches!(cli.command, Some(Commands::Catalog(_))) {
+            Self::Catalog(root)
+        } else {
+            Self::Provider(root)
+        }
+    }
+
+    fn provider(self) -> ProviderScope {
+        match self {
+            Self::Provider(root) | Self::Catalog(root) => root,
+        }
+    }
+
+    fn home(self) -> bool {
+        self.provider() == ProviderScope::Home
+    }
+
+    fn catalog(self) -> bool {
+        matches!(self, Self::Catalog(_))
+    }
+}
+
 pub struct ContextOptions {
-    pub home: bool,
-    pub catalog: bool,
-    pub project: bool,
+    scope: Scope,
     pub json: bool,
     pub targets: Vec<TargetName>,
     targets_explicit: bool,
     output_value: RefCell<Option<Value>>,
-    outcomes: RefCell<Vec<Value>>,
+    outcomes: RefCell<Vec<Envelope>>,
 }
 impl ContextOptions {
+    fn require_provider(&self, message: &'static str) -> anyhow::Result<()> {
+        if self.scope.catalog() {
+            bail!(message);
+        }
+        Ok(())
+    }
+
     pub fn root(&self) -> anyhow::Result<PathBuf> {
-        if self.home {
+        if self.scope.home() {
             Ok(home_dir())
         } else {
             discover_project(&std::env::current_dir()?)
         }
     }
     pub fn plugin_root(&self) -> anyhow::Result<PathBuf> {
-        if self.project {
+        if self.scope.provider() == ProviderScope::Project {
             self.root()
         } else {
             Ok(home_dir())
         }
     }
     pub fn output(&self, value: impl Serialize) -> anyhow::Result<()> {
-        let mut value = serde_json::to_value(value)?;
-        let reports = self.outcomes.borrow();
-        if !reports.is_empty() {
-            if !value.is_object() {
-                value = json!({"data":value});
-            }
-            value["ok"] = json!(true);
-            value["results"] = json!(reports
-                .iter()
-                .flat_map(|v| v["results"].as_array().into_iter().flatten().cloned())
-                .collect::<Vec<_>>());
-            value["retryTargets"] = json!([]);
-        }
+        let value = Envelope::output(serde_json::to_value(value)?, &self.outcomes.borrow())?;
         self.output_value.replace(Some(value));
         Ok(())
     }
@@ -72,60 +112,58 @@ impl ContextOptions {
         &self,
         operation: &str,
         resource: &str,
-        mut action: impl FnMut(TargetName) -> anyhow::Result<T>,
+        action: impl FnMut(TargetName) -> anyhow::Result<T>,
     ) -> anyhow::Result<Vec<Value>> {
-        let mut report = OperationReport::new(operation, resource);
-        let mut values = Vec::new();
-        for &target in &self.targets {
-            let result = action(target).and_then(|value| Ok(serde_json::to_value(value)?));
-            if let Ok(value) = &result {
-                values.push(value.clone());
-            }
-            report.push(target, result);
-        }
-        self.outcomes.borrow_mut().push(report.finish()?);
+        let (report, values) = collect_targets(operation, resource, &self.targets, action)?;
+        self.outcomes.borrow_mut().push(report);
         Ok(values)
     }
     pub fn completed_targets(&self, operation: &str, resource: &str) -> anyhow::Result<()> {
-        let mut report = OperationReport::new(operation, resource);
-        for &target in &self.targets {
-            report.push(target, Ok(json!({"completed":true})));
-        }
-        self.outcomes.borrow_mut().push(report.finish()?);
+        self.for_targets(operation, resource, |_| Ok(json!({"completed":true})))?;
         Ok(())
     }
     pub fn done(&self, message: impl Into<String>) -> anyhow::Result<()> {
-        self.output(json!({"ok": true, "message": message.into()}))
+        self.output(Envelope::success(message))
     }
     pub fn tui(&self, tab: crate::tui::app::ActiveTab) -> anyhow::Result<()> {
         if self.json || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             bail!("Interactive setup requires a terminal. Use list, add, import, or install for automation.");
         }
-        if self.catalog {
-            bail!("The TUI manages provider scopes; use --catalog list/add/import for catalog operations");
-        }
+        self.require_provider(
+            "The TUI manages provider scopes; use --catalog list/add/import for catalog operations",
+        )?;
         let config = read_acm_config()?;
-        let no_configured_defaults = config
-            .get("default_targets")
-            .and_then(toml::Value::as_array)
-            .is_none_or(Vec::is_empty);
-        let targets = if !self.targets_explicit && no_configured_defaults {
+        let targets = if !self.targets_explicit
+            && crate::targets::configured_default_targets(&config)?.is_empty()
+        {
             let registry = crate::targets::global_registry()?;
             registry
                 .select(Some(&["all".into()]), &config)?
                 .into_iter()
-                .map(|instance| {
-                    if instance.builtin {
-                        instance.provider
-                    } else {
-                        TargetName::Profile(instance)
-                    }
-                })
+                .map(|instance| instance.target())
                 .collect()
         } else {
             self.targets.clone()
         };
         crate::tui::app::run_tui_tab(&self.root()?, &targets, tab)
+    }
+}
+
+/// Search values, not schema keys. Environment variable names are user data stored as keys.
+fn contains_text(value: &Value, needle: &str) -> bool {
+    let has = |text: &str| text.to_lowercase().contains(needle);
+    match value {
+        Value::Null => false,
+        Value::String(text) => has(text),
+        Value::Array(values) => values.iter().any(|value| contains_text(value, needle)),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            contains_text(value, needle)
+                || key == "env"
+                    && value
+                        .as_object()
+                        .is_some_and(|variables| variables.keys().any(|name| has(name)))
+        }),
+        scalar => has(&scalar.to_string()),
     }
 }
 
@@ -164,9 +202,8 @@ pub fn filtered(items: Vec<Value>, filters: &Filters, metadata: &Value) -> Vec<V
                 return None;
             }
             if filters.search.as_ref().is_some_and(|search| {
-                !format!("{item} {meta}")
-                    .to_lowercase()
-                    .contains(&search.to_lowercase())
+                let needle = search.to_lowercase();
+                !contains_text(&item, &needle) && !contains_text(&meta, &needle)
             }) {
                 return None;
             }
@@ -191,30 +228,20 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
     };
     let mut targets: Vec<TargetName> = selected
         .into_iter()
-        .map(|instance| {
-            if instance.builtin {
-                instance.provider
-            } else {
-                TargetName::Profile(instance)
-            }
-        })
+        .map(|instance| instance.target())
         .collect();
-    // Project MCP/skill files belong to the provider, not to an account.
-    // Process a shared path once even when `all` includes several accounts.
-    if !cli.home
-        && !cli.catalog
-        && matches!(
-            cli.command,
-            Some(Commands::Mcp(_)) | Some(Commands::Skill(_))
-        )
-    {
-        let mut providers = std::collections::HashSet::new();
-        targets.retain(|target| providers.insert(target.provider()));
+    let scope = Scope::resolve(&cli);
+    if matches!(
+        scope,
+        Scope::Provider(ProviderScope::Default | ProviderScope::Project)
+    ) && matches!(
+        cli.command,
+        Some(Commands::Mcp(_)) | Some(Commands::Skill(_))
+    ) {
+        targets = crate::targets::one_per_provider(&targets);
     }
-    let mut ctx = ContextOptions {
-        home: cli.home,
-        catalog: cli.catalog,
-        project: cli.project,
+    let ctx = ContextOptions {
+        scope,
         json: cli.json,
         targets,
         targets_explicit: cli.targets.is_some(),
@@ -222,11 +249,13 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
         outcomes: RefCell::new(Vec::new()),
     };
     if cli.verbose {
-        let scope = if ctx.catalog || matches!(cli.command, Some(Commands::Catalog(_))) {
+        let scope = if ctx.scope.catalog() {
             "catalog"
-        } else if ctx.home {
+        } else if ctx.scope.home() {
             "home"
-        } else if matches!(cli.command, Some(Commands::Plugin(_))) && !ctx.project {
+        } else if matches!(cli.command, Some(Commands::Plugin(_)))
+            && ctx.scope.provider() != ProviderScope::Project
+        {
             "home (native plugins)"
         } else {
             "project"
@@ -249,20 +278,17 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Some(Commands::Mcp(args)) => mcp::run(&ctx, args),
         Some(Commands::Skill(args)) => skill::run(&ctx, args),
         Some(Commands::Plugin(args)) => plugin::run(&ctx, args),
-        Some(Commands::Catalog(args)) => {
-            ctx.catalog = true;
-            match args.command {
-                Some(CatalogCommands::Mcp(args)) => mcp::run(&ctx, args),
-                Some(CatalogCommands::Skill(args)) => skill::run(&ctx, args),
-                Some(CatalogCommands::Publish(args)) => ctx.output(crate::core::publish::publish(
-                    args.allowlist.as_deref(),
-                    args.to.as_deref(),
-                    args.commit,
-                    args.dry_run,
-                )?),
-                None => status(&ctx, false),
-            }
-        }
+        Some(Commands::Catalog(args)) => match args.command {
+            Some(CatalogCommands::Mcp(args)) => mcp::run(&ctx, args),
+            Some(CatalogCommands::Skill(args)) => skill::run(&ctx, args),
+            Some(CatalogCommands::Publish(args)) => ctx.output(crate::core::publish::publish(
+                args.allowlist.as_deref(),
+                args.to.as_deref(),
+                args.commit,
+                args.dry_run,
+            )?),
+            None => status(&ctx, false),
+        },
         Some(Commands::Scan(args)) => ctx.output(crate::core::discovery::scan_import(
             &ctx.root()?,
             &ctx.targets,
@@ -274,39 +300,29 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
     match result {
         Ok(()) => ctx.flush(),
         Err(error) => {
-            let structured = error.downcast_ref::<OperationFailure>();
-            let mut report = structured
-                .map(|failure| failure.report.clone())
-                .or_else(|| ctx.output_value.take())
-                .unwrap_or_else(|| json!({}));
-            if !report.is_object() {
-                report = json!({"data":report});
-            }
-            report["ok"] = json!(false);
-            if structured.is_none() {
-                report["error"] =
-                    json!({"code":error_code(&error),"message":redact_text(&format!("{error:#}"))});
-            }
-            if !ctx.outcomes.borrow().is_empty() {
-                report["completedOperations"] = json!(*ctx.outcomes.borrow());
-            }
-            Err(OperationFailure { report }.into())
+            Err(
+                Envelope::error_response(&error, ctx.output_value.take(), ctx.outcomes.take())
+                    .into(),
+            )
         }
     }
 }
 
 fn status(ctx: &ContextOptions, verify: bool) -> anyhow::Result<()> {
-    if ctx.catalog {
+    if ctx.scope.catalog() {
         if verify {
             bail!("Native verification requires a provider scope");
         }
-        return ctx.output(json!({"catalog": get_catalog_dir(), "mcps": crate::catalog::store::list_mcps()?, "skills": crate::catalog::store::list_skills()?, "plugins": crate::core::plugin::catalog_plugin_ids()?}));
+        let (mcps, skills) = crate::catalog::store::catalog_lists()?;
+        return ctx.output(json!({"catalog": get_catalog_dir(), "mcps":mcps, "skills":skills, "plugins": crate::core::plugin::catalog_plugin_ids()?}));
     }
     let root = ctx.root()?;
-    let mut value = json!({"projectRoot": root, "mcps": crate::core::mcp::get_mcp_workspace_status(&root, &ctx.targets)?, "skills": crate::core::skill::get_skill_workspace_status(&root, &ctx.targets)?, "plugins": crate::core::plugin::get_plugin_workspace_status(&ctx.plugin_root()?, &ctx.targets)?});
+    let plugin_root = ctx.plugin_root()?;
+    let workspace = crate::core::workspace::read(&root, &ctx.targets, &plugin_root);
+    let mut value = json!({"projectRoot": root, "mcps": workspace.mcps?, "skills": workspace.skills?, "plugins": workspace.plugins?});
     if verify {
         value["verification"] = crate::core::plugin_verification::verify_plugins(
-            &ctx.plugin_root()?,
+            &plugin_root,
             &[],
             &ctx.targets,
             false,
@@ -315,13 +331,20 @@ fn status(ctx: &ContextOptions, verify: bool) -> anyhow::Result<()> {
     ctx.output(value)
 }
 fn diagnostics(ctx: &ContextOptions, fix: bool, strict: bool) -> anyhow::Result<()> {
-    let root = if ctx.catalog {
+    let root = if ctx.scope.catalog() {
         get_catalog_dir()
     } else {
         ctx.root()?
     };
-    let report =
-        crate::core::doctor::run_doctor(root, fix, if ctx.catalog { &[] } else { &ctx.targets })?;
+    let report = crate::core::doctor::run_doctor(
+        root,
+        fix,
+        if ctx.scope.catalog() {
+            &[]
+        } else {
+            &ctx.targets
+        },
+    )?;
     ctx.output(&report)?;
     if report.has_errors || (strict && report.has_warnings) {
         bail!(
@@ -344,5 +367,40 @@ pub fn metadata_block(path: &std::path::Path, key: &str) -> anyhow::Result<Value
 }
 pub fn expect_catalog_skill(id: &str) -> anyhow::Result<crate::types::SkillCatalogEntry> {
     crate::catalog::store::get_skill(id)?
-        .with_context(|| format!("Skill {id} not found in catalog"))
+        .with_context(|| ErrorCode::NotFound.says(format!("Skill {id} not found in catalog")))
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn scope_keeps_implicit_project_separate_from_explicit_project() {
+        for (args, expected) in [
+            (
+                vec!["acm", "plugin", "list"],
+                Scope::Provider(ProviderScope::Default),
+            ),
+            (
+                vec!["acm", "--project", "plugin", "list"],
+                Scope::Provider(ProviderScope::Project),
+            ),
+            (
+                vec!["acm", "skill", "list", "--home"],
+                Scope::Provider(ProviderScope::Home),
+            ),
+            (
+                vec!["acm", "--catalog", "skill", "list"],
+                Scope::Catalog(ProviderScope::Default),
+            ),
+            (
+                vec!["acm", "--home", "catalog", "skill", "list"],
+                Scope::Catalog(ProviderScope::Home),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(Scope::resolve(&cli), expected);
+        }
+    }
 }

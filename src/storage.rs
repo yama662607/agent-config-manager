@@ -1,4 +1,5 @@
 //! Locked read-modify-write operations and durable same-directory replacement.
+use crate::error::ErrorCode;
 use anyhow::{bail, Context};
 use fs2::FileExt;
 use serde_json::{Map, Value};
@@ -26,7 +27,8 @@ impl FileLock {
                 Ok(()) => return Ok(Self(file)),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
-                        bail!("Timed out waiting for {}", path.display());
+                        bail!(ErrorCode::Timeout
+                            .says(format!("Timed out waiting for {}", path.display())));
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -134,12 +136,15 @@ fn merge_table(old: &mut toml_edit::Table, new: &toml_edit::Table, before: &Valu
     }
 }
 
+pub(crate) fn lock_value(path: &Path) -> anyhow::Result<FileLock> {
+    FileLock::acquire(&lock_path(&canonical_destination(path)))
+}
+
 pub fn update_value<T>(
     path: &Path,
     update: impl FnOnce(&mut Value) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let resolved = canonical_destination(path);
-    let _lock = FileLock::acquire(&lock_path(&resolved))?;
+    let _lock = lock_value(path)?;
     let mut value = read_value(path)?;
     let before = value.clone();
     let result = update(&mut value)?;
@@ -196,4 +201,39 @@ pub fn resource_lock_path(path: &Path) -> PathBuf {
         "{:x}.lock",
         Sha256::digest(key.to_string_lossy().as_bytes())
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn toml_updates_touch_only_changed_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "# top\nkeep = 1 # inline\ngone = true\n\n# table\n[server]\n# nested\nurl = 'x'\nport = 1\n",
+        )
+        .unwrap();
+        let mut value = read_value(&path).unwrap();
+        value.as_object_mut().unwrap().remove("gone");
+        value["server"]["port"] = json!(2);
+        value["added"] = json!({"list": [1, 2]});
+        write_value(&path, &value).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        for kept in [
+            "# top",
+            "keep = 1 # inline",
+            "# table",
+            "# nested",
+            "url = 'x'",
+        ] {
+            assert!(text.contains(kept), "{kept} missing from\n{text}");
+        }
+        assert!(!text.contains("gone"));
+        assert_eq!(read_value(&path).unwrap(), value);
+    }
 }

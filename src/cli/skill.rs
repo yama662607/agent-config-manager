@@ -1,14 +1,16 @@
+mod commands;
 use super::*;
 use crate::catalog::metadata::update_skill_metadata;
 use crate::catalog::store::*;
 use crate::core::placement::SkillPlacementMode;
 use crate::core::skill::destination::{Destination, Source};
-use crate::core::skill::plan::{Action, Change, TargetPlan};
+use crate::core::skill::plan::{Action, Change, Rename, TargetPlan};
 use crate::core::skill::*;
 use crate::core::skill_source::*;
 use crate::error::ErrorCode;
 use crate::storage::{object_at, update_value};
 use crate::types::{IssueSeverity, ResourceSource};
+use commands::{update_catalog, Removal};
 use std::fs;
 use std::path::Path;
 
@@ -137,9 +139,9 @@ pub fn run(ctx: &ContextOptions, args: SkillArgs) -> anyhow::Result<()> {
             new_name,
             source,
         } => run_rename(ctx, old_name, new_name, source),
-        SkillSubcommands::Remove { id } => run_remove(ctx, id),
+        SkillSubcommands::Remove { id } => Removal::plan(ctx, false)?.apply(ctx, &id),
         SkillSubcommands::Enable { id } => run_enable(ctx, id),
-        SkillSubcommands::Disable { id } => run_disable(ctx, id),
+        SkillSubcommands::Disable { id } => Removal::plan(ctx, true)?.apply(ctx, &id),
         SkillSubcommands::Validate { path } => run_validate(ctx, path),
         SkillSubcommands::Meta(args) => run_meta(ctx, args),
         SkillSubcommands::Outdated { id, all } => ctx.output(skill_outdated(id.as_deref(), all)?),
@@ -268,13 +270,8 @@ fn run_import(
 ) -> anyhow::Result<()> {
     if no_catalog {
         ctx.require_provider("--no-catalog conflicts with catalog scope")?;
-        let source = path.canonicalize()?;
-        let source = if source.is_file() {
-            source.parent().unwrap().to_path_buf()
-        } else {
-            source
-        };
-        let id = id.unwrap_or_else(|| source.file_name().unwrap().to_string_lossy().into_owned());
+        let source = import_directory(path.canonicalize()?)?;
+        let id = import_id(&source, id.as_deref())?;
         deploy_directory(
             ctx,
             &id,
@@ -323,35 +320,12 @@ fn run_update(
     force: bool,
     placement: PlacementArgs,
 ) -> anyhow::Result<()> {
-    if let Some(id) = &id {
-        expect_catalog_skill(id)?;
-    }
     if ctx.scope.catalog() {
-        let ids: Vec<_> = list_skills()?
-            .into_iter()
-            .filter(|entry| id.as_ref().is_none_or(|id| *id == entry.id))
-            .map(|entry| entry.id)
-            .collect();
-        ctx.output(crate::core::operations::collect_resources(
-            "skill.update",
-            &ids,
-            |id| {
-                let meta = skill_metadata_entry(id)?;
-                if meta.forked == Some(true) && !force {
-                    return Ok(json!({"id":id,"state":"forked","updated":false}));
-                }
-                let Some(source) = meta.source_url.as_deref() else {
-                    return Ok(json!({"id":id,"state":"no-source","updated":false}));
-                };
-                if source.starts_with("https://") {
-                    install_skill(source, Some(id), true)?;
-                } else {
-                    import_skill(&expand_home(source), Some(id), true)?;
-                }
-                Ok(json!({"id":id,"updated":true}))
-            },
-        )?)
+        update_catalog(ctx, id.as_deref(), force, false)
     } else {
+        if let Some(id) = &id {
+            expect_catalog_skill(id)?;
+        }
         let root = ctx.root()?;
         let results = ctx.for_targets("skill.update", id.as_deref().unwrap_or("*"), |target| {
             skill_update_with_placement(&root, id.as_deref(), &[target], force, mode(&placement))
@@ -419,24 +393,6 @@ fn run_rename(
     ctx.done(format!("Renamed {old_name} to {new_name}"))
 }
 
-fn run_remove(ctx: &ContextOptions, id: String) -> anyhow::Result<()> {
-    if ctx.scope.catalog() {
-        if !remove_skill(&id)? {
-            bail!(ErrorCode::NotFound.says(format!("Skill {id} not found in catalog")));
-        }
-        update_value(&get_skills_metadata_path(), |v| {
-            object_at(v, "skills")?.remove(&id);
-            Ok(())
-        })?;
-    } else {
-        let root = ctx.root()?;
-        ctx.for_targets("skill.remove", &id, |target| {
-            skill_remove(&root, &id, &[target])
-        })?;
-    }
-    ctx.done(format!("Removed skill {id}"))
-}
-
 fn run_enable(ctx: &ContextOptions, id: String) -> anyhow::Result<()> {
     ctx.require_provider("Select a provider scope to enable skills")?;
     let root = ctx.root()?;
@@ -444,15 +400,6 @@ fn run_enable(ctx: &ContextOptions, id: String) -> anyhow::Result<()> {
         skill_add(&root, &id, &[target], None)
     })?;
     ctx.done(format!("Enabled skill {id}"))
-}
-
-fn run_disable(ctx: &ContextOptions, id: String) -> anyhow::Result<()> {
-    ctx.require_provider("Select a provider scope to disable skills")?;
-    let root = ctx.root()?;
-    ctx.for_targets("skill.disable", &id, |target| {
-        skill_remove(&root, &id, &[target])
-    })?;
-    ctx.done(format!("Disabled skill {id}"))
 }
 
 fn run_validate(ctx: &ContextOptions, path: PathBuf) -> anyhow::Result<()> {
@@ -740,7 +687,9 @@ fn preview(ctx: &ContextOptions, command: &SkillSubcommands) -> anyhow::Result<(
                 !no_catalog,
             )?)
         }
-        SkillSubcommands::Update { id, force, .. } => preview_update(ctx, id, *force),
+        SkillSubcommands::Update { id, force, .. } => {
+            update_catalog(ctx, id.as_deref(), *force, true)
+        }
         SkillSubcommands::Restore {
             id,
             backup_id,
@@ -759,7 +708,8 @@ fn preview(ctx: &ContextOptions, command: &SkillSubcommands) -> anyhow::Result<(
             )?)
         }
         SkillSubcommands::Remove { id } | SkillSubcommands::Disable { id } => {
-            preview_remove(ctx, id, matches!(command, SkillSubcommands::Disable { .. }))
+            Removal::plan(ctx, matches!(command, SkillSubcommands::Disable { .. }))?
+                .preview(ctx, id)
         }
         SkillSubcommands::Link {
             path,
@@ -845,18 +795,8 @@ fn preview_import(
     if ctx.scope.catalog() && no_catalog {
         bail!("--no-catalog conflicts with catalog scope");
     }
-    let source = path.canonicalize()?;
-    let source = if source.is_file() {
-        source
-            .parent()
-            .context("Missing skill parent")?
-            .to_path_buf()
-    } else {
-        source
-    };
-    let id = id
-        .clone()
-        .unwrap_or_else(|| source.file_name().unwrap().to_string_lossy().into_owned());
+    let source = import_directory(path.canonicalize()?)?;
+    let id = import_id(&source, id.as_deref())?;
     ctx.output(preview_source(
         ctx,
         &id,
@@ -865,97 +805,6 @@ fn preview_import(
         force,
         !no_catalog,
     )?)
-}
-
-fn preview_update(ctx: &ContextOptions, id: &Option<String>, force: bool) -> anyhow::Result<()> {
-    let mut results = Vec::new();
-    if let Some(id) = id {
-        expect_catalog_skill(id)?;
-    }
-    for entry in list_skills()? {
-        if id.as_ref().is_some_and(|id| *id != entry.id) {
-            continue;
-        }
-        let meta = skill_metadata_entry(&entry.id)?;
-        if meta.forked == Some(true) && !force {
-            results.push(json!({"id":entry.id,"state":"forked","skipped":true}));
-            continue;
-        }
-        let Some(source) = meta.source_url.as_deref() else {
-            results.push(json!({"id":entry.id,"state":"no-source","skipped":true}));
-            continue;
-        };
-        if source.starts_with("https://") {
-            let downloaded = download_skill(source, Some(&entry.id))?;
-            results.push(serde_json::to_value(preview_source(
-                ctx,
-                &entry.id,
-                downloaded.directory.path(),
-                &PlacementArgs {
-                    copy: true,
-                    link: false,
-                },
-                true,
-                true,
-            )?)?);
-        } else {
-            results.push(serde_json::to_value(preview_source(
-                ctx,
-                &entry.id,
-                &expand_home(source),
-                &PlacementArgs {
-                    copy: true,
-                    link: false,
-                },
-                true,
-                true,
-            )?)?);
-        }
-    }
-    ctx.output(json!({"ok":true,"dryRun":true,"operation":"skill.update","results":results}))
-}
-
-fn preview_remove(ctx: &ContextOptions, id: &str, disable: bool) -> anyhow::Result<()> {
-    if ctx.scope.catalog() && disable {
-        bail!("Select a provider scope to disable skills");
-    }
-    let mut changes = Vec::new();
-    if ctx.scope.catalog() {
-        expect_catalog_skill(id)?;
-        changes.push(json!({
-            "target": "catalog",
-            "path": get_catalog_skill_dir(id),
-            "action": "remove",
-            "metadataPath": get_skills_metadata_path(),
-        }));
-    } else {
-        let root = ctx.root()?;
-        for &target in &ctx.targets {
-            let path = get_skill_path(&root, target, id);
-            let destination = Destination::new(&root, target, id);
-            let action = if destination.registry() {
-                "disable"
-            } else if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-                "unlink"
-            } else {
-                "remove"
-            };
-            let destination = destination.path();
-            changes.push(json!({
-                "target": target,
-                "path": destination,
-                "action": action,
-                "exists": path.exists(),
-            }));
-        }
-    }
-    ctx.output(json!({
-        "ok": true,
-        "dryRun": true,
-        "operation": "skill.remove",
-        "resource": id,
-        "changes": changes,
-    }))
 }
 
 fn preview_link(
@@ -1022,30 +871,26 @@ fn preview_rename(
 ) -> anyhow::Result<()> {
     crate::core::validate::validate_skill_name(new_name)?;
     expect_catalog_skill(old_name)?;
-    let mut changes = vec![json!({
-        "target": "catalog",
-        "from": get_catalog_skill_dir(old_name),
-        "to": get_catalog_skill_dir(new_name),
-        "blocked": fs::symlink_metadata(get_catalog_skill_dir(new_name)).is_ok(),
-        "newSource": source,
-    })];
+    let catalog = Rename::catalog(old_name, new_name);
+    let mut blocked = catalog.blocked;
+    let mut changes = vec![
+        json!({"target":"catalog","from":catalog.from,"to":catalog.to,"blocked":blocked,"newSource":source}),
+    ];
     if !ctx.scope.catalog() {
         let root = ctx.root()?;
         for &target in &ctx.targets {
-            let destination = get_skill_path(&root, target, new_name);
-            changes.push(json!({
-                "target": target,
-                "from": get_skill_path(&root,target,old_name),
-                "to": destination,
-                "blocked": fs::symlink_metadata(destination).is_ok(),
-            }));
+            let plan = Rename::provider(&root, target, old_name, new_name);
+            blocked |= plan.blocked;
+            changes.push(
+                json!({"target":target,"from":plan.from,"to":plan.to,"blocked":plan.blocked}),
+            );
         }
     }
     ctx.output(json!({
         "ok": true,
         "dryRun": true,
         "operation": "skill.rename",
-        "blocked": changes.iter().any(|value|value["blocked"]==true),
+        "blocked": blocked,
         "changes": changes,
     }))
 }

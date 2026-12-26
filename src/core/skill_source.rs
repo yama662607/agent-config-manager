@@ -167,21 +167,37 @@ pub fn search_skills(query: &str) -> anyhow::Result<Value> {
     Ok(result.get("skills").cloned().unwrap_or_else(|| json!([])))
 }
 
+pub(crate) fn import_directory(source: std::path::PathBuf) -> anyhow::Result<std::path::PathBuf> {
+    Ok(if source.is_file() {
+        source
+            .parent()
+            .context("Missing skill parent")?
+            .to_path_buf()
+    } else {
+        source
+    })
+}
+
+pub(crate) fn import_id(source: &Path, name: Option<&str>) -> anyhow::Result<String> {
+    Ok(match name {
+        Some(name) => name.to_owned(),
+        None => source
+            .file_name()
+            .context("Missing skill directory name")?
+            .to_string_lossy()
+            .into_owned(),
+    })
+}
+
 pub fn import_skill(source: &Path, name: Option<&str>, force: bool) -> anyhow::Result<String> {
     let source = source
         .canonicalize()
         .context(ErrorCode::NotFound.says("Skill source does not exist"))?;
-    let source = if source.is_file() {
-        source.parent().unwrap().to_path_buf()
-    } else {
-        source
-    };
+    let source = import_directory(source)?;
     if !source.join("SKILL.md").is_file() {
         bail!("No SKILL.md in {}", source.display());
     }
-    let id = name
-        .map(str::to_owned)
-        .unwrap_or_else(|| source.file_name().unwrap().to_string_lossy().into_owned());
+    let id = import_id(&source, name)?;
     validate_skill_name(&id)?;
     let destination = get_catalog_skill_dir(&id);
     if destination.canonicalize().ok().as_ref() == Some(&source) {

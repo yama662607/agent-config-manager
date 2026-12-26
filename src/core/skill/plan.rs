@@ -121,6 +121,33 @@ impl SkillPlan {
     }
 }
 
+/// Compute the same move again under the rename lock before changing files.
+pub(crate) struct Rename {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub blocked: bool,
+}
+
+impl Rename {
+    fn new(from: PathBuf, to: PathBuf) -> Self {
+        let blocked = std::fs::symlink_metadata(&to).is_ok();
+        Self { from, to, blocked }
+    }
+
+    pub fn catalog(old: &str, new: &str) -> Self {
+        use crate::paths::get_catalog_skill_dir;
+        Self::new(get_catalog_skill_dir(old), get_catalog_skill_dir(new))
+    }
+
+    pub fn provider(root: &std::path::Path, target: TargetName, old: &str, new: &str) -> Self {
+        use crate::paths::get_skill_path;
+        Self::new(
+            get_skill_path(root, target, old),
+            get_skill_path(root, target, new),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

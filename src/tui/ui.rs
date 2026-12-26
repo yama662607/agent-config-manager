@@ -666,19 +666,16 @@ fn help_lines(lines: &mut Vec<Line<'static>>) -> &'static str {
 }
 
 fn result_lines(app: &App, lines: &mut Vec<Line<'static>>) -> &'static str {
-    let msg = app.status_message.as_deref().unwrap_or_default();
-    let failed = msg.contains("Error") || msg.contains("failed") || msg.contains("失敗");
-    if failed {
-        lines.push(Line::from(span(
-            "失敗した処理があります。対象ごとの結果を確認してください。",
-            GOLD,
-        )));
+    if let Some(outcome) = &app.outcome {
+        if outcome.is_failure() {
+            lines.push(Line::from(span(
+                "失敗した処理があります。対象ごとの結果を確認してください。",
+                GOLD,
+            )));
+        }
+        lines.push(Line::from(outcome.summary().to_owned()));
+        lines.extend(outcome.details().map(Line::from));
     }
-    lines.extend(
-        redact_text(msg)
-            .split("; ")
-            .map(|s| Line::from(s.to_owned())),
-    );
     "操作結果"
 }
 
@@ -1035,7 +1032,7 @@ fn draw(f: &mut Frame, app: &mut App) -> Option<usize> {
         popup(f, app, panel);
         return None;
     }
-    let message = app.status_message.is_some() || !app.pending_edit_targets.is_empty();
+    let message = app.outcome.is_some() || !app.pending_edit_targets.is_empty();
     let [top, tools, body, status, bottom] = Layout::vertical([
         C::Length(3),
         C::Length(u16::from(
@@ -1138,11 +1135,11 @@ fn draw(f: &mut Frame, app: &mut App) -> Option<usize> {
             Paragraph::new(format!(" 編集先  {}", t.display_name())).style(bold(GOLD)),
             status,
         );
-    } else if let Some(msg) = &app.status_message {
-        let message = redact_text(msg);
-        let summary = match message.split_once("; ") {
-            Some((first, _)) => format!(" {first}   ! 詳細"),
-            None => format!(" !  {message}"),
+    } else if let Some(msg) = &app.outcome {
+        let summary = if msg.details().len() == 0 {
+            format!(" !  {}", msg.summary())
+        } else {
+            format!(" {}   ! 詳細", msg.summary())
         };
         f.render_widget(Paragraph::new(summary).style(fg(GOLD)), status);
     }

@@ -57,7 +57,7 @@ home_dir = "~/.claude-personal"
         home.join(".claude-personal/skills/fixture/SKILL.md")
             .is_file(),
         "{:?}",
-        app.status_message
+        app.outcome
     );
     assert!(!home.join(".claude/skills/fixture").exists());
 }

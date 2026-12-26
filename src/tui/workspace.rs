@@ -1,5 +1,7 @@
 use super::app::{ActiveTab, App, Overlay};
 use super::view::Filter;
+use super::Outcome;
+use crate::core::operations::Batch;
 use crate::core::skill::deployment::tracked::{Action, Receipt, Review};
 use crate::paths::{get_tui_history_path, get_tui_state_path};
 use crate::storage::{object_at, read_value, update_value};
@@ -125,7 +127,7 @@ impl App {
             Ok(())
         })();
         if let Err(e) = loaded {
-            self.status_message = Some(e.to_string());
+            self.outcome = Some(Outcome::failure(e.to_string()));
             return;
         }
         self.show(panel);
@@ -190,11 +192,11 @@ impl App {
                             bail!("現在のカタログには対象スキルがありません");
                         }
                         self.overlay = None;
-                        self.status_message = Some(format!(
+                        self.outcome = Some(Outcome::notice(format!(
                             "{name}  {}件選択  未登録{}件",
                             marks.len(),
                             missing
-                        ));
+                        )));
                         self.marked = marks;
                         self.filter = Filter::All;
                         self.search_query.clear();
@@ -229,10 +231,10 @@ impl App {
             }
             Ok(())
         })?;
-        self.status_message = Some(format!(
+        self.outcome = Some(Outcome::notice(format!(
             "セット「{name}」を{}しました",
             if delete { "削除" } else { "保存" }
-        ));
+        )));
         self.overlay = None;
         Ok(())
     }
@@ -268,6 +270,7 @@ impl App {
             .context("履歴がありません")?;
         let targets = self.destinations();
         let mut results = vec![];
+        let mut failed = false;
         update_value(&get_tui_history_path(), |v| {
             let mut log = groups(v, &key)?;
             let group = log
@@ -290,7 +293,10 @@ impl App {
                         group.restored.push(i);
                         "取り消しました".into()
                     }
-                    Err(e) => format!("失敗  {e:#}"),
+                    Err(e) => {
+                        failed = true;
+                        format!("失敗  {e:#}")
+                    }
                 };
                 results.push(format!("{}  {}  {info}", item.name, item.target));
             }
@@ -298,7 +304,13 @@ impl App {
             v[key] = serde_json::to_value(log)?;
             Ok(())
         })?;
-        self.status_message = Some(results.join("; "));
+        let mut results = results.into_iter();
+        let mut outcome = Outcome::notice(results.next().unwrap_or_default());
+        outcome.failed = failed;
+        for line in results {
+            outcome.add(line);
+        }
+        self.outcome = Some(outcome);
         self.refresh_after_action();
         Ok(())
     }
@@ -353,8 +365,7 @@ impl App {
     pub(super) fn commit_skills(&mut self) {
         let mut receipts = vec![];
         let mut retry = BTreeSet::new();
-        let mut failed = BTreeSet::new();
-        let mut results = vec![];
+        let mut results = Batch::<String>::default();
         let batch = !self.marked.is_empty();
         let action = self
             .work
@@ -365,7 +376,6 @@ impl App {
         let mut successes = 0;
         let mut failures = 0;
         for plan in &self.work.plans {
-            let label = self.target_label(plan.target);
             let result = if plan.action == Action::Add && batch {
                 self.check_registry(plan.target)
             } else {
@@ -376,28 +386,25 @@ impl App {
                 Ok(Some(r)) => {
                     receipts.push(r);
                     successes += 1;
-                    format!("{}しました", plan.action.label())
+                    Ok(Some(format!("{}しました", plan.action.label())))
                 }
-                Ok(None) => "変更なし".into(),
+                Ok(None) => Ok(Some("変更なし".into())),
                 Err(e) => {
                     failures += 1;
                     retry.insert(plan.name.clone());
-                    failed.insert(label.clone());
-                    format!("失敗 ({e:#})")
+                    Err(e)
                 }
             };
-            results.push(format!("{label}  {detail}  {}", plan.name));
+            results.push(Some(plan.target), &plan.name, detail);
         }
-        let count = results.len();
-        let summary = if count == 0 {
+        let summary = if results.results.is_empty() {
             "変更対象はありません".into()
-        } else if !failed.is_empty() {
+        } else if results.has_failures() {
             format!(
-                "失敗した処理  スキルの{}  {} {successes}件  失敗 {}件; 再試行の対象  {}",
+                "失敗した処理  スキルの{}  {} {successes}件  失敗 {}件",
                 action.label(),
                 action.label(),
-                failures,
-                failed.into_iter().collect::<Vec<_>>().join(", ")
+                failures
             )
         } else if batch {
             format!("一括操作  {successes}件{}しました。", action.label())
@@ -408,13 +415,12 @@ impl App {
         self.leave_targets();
         self.marked = if batch { retry } else { BTreeSet::new() };
         self.work.plans.clear();
-        self.status_message = Some(format!("{summary}; {}", results.join("; ")));
+        let mut outcome =
+            Outcome::batch(summary, results, |target| self.target_label(target), true);
         if let Err(e) = saved {
-            self.status_message = Some(format!(
-                "履歴保存に失敗  {e}。操作結果は反映済みです; {}",
-                self.status_message.take().unwrap_or_default()
-            ));
+            outcome.prepend_error(format!("履歴保存に失敗  {e}。操作結果は反映済みです"));
         }
+        self.outcome = Some(outcome);
         self.refresh_after_action();
     }
 

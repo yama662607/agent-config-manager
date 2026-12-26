@@ -53,33 +53,51 @@ fn test_tui_full_interaction_scenarios() {
     ];
     let mut app = App::new(dir.path().to_path_buf(), targets);
 
-    // --- Scenario 1: Initial State & Tab Navigation ---
+    exercise_navigation(&mut app, dir.path());
+    confirm_destinations(&mut app, dir.path());
+    scroll_and_search(&mut app);
+    for (key, label) in [
+        ('1', "スキル"),
+        ('2', "MCP"),
+        ('3', "プラグイン"),
+        ('4', "診断"),
+    ] {
+        press(&mut app, key);
+        assert_eq!(app.active_tab, ActiveTab::ALL[key as usize - '1' as usize]);
+        let rendered = screen(&mut app, 140, 45);
+        assert!(rendered.contains(label), "{rendered}");
+    }
+    // --- Scenario 8: Exit Key ('q') ---
+    assert!(app.running);
+    app.handle_key(make_key(KeyCode::Char('q')));
+    assert!(!app.running);
+}
+
+fn exercise_navigation(app: &mut App, project: &std::path::Path) {
     assert_eq!(app.active_tab, ActiveTab::Skills);
     assert_eq!(app.skills.len(), 3);
     assert!(!app.is_home_scope);
 
-    // --- Scenario 2: Scope Switching ('H') ---
     app.handle_key(make_key(KeyCode::Char('H')));
     assert!(app.is_home_scope);
     assert_eq!(app.project_root, home_dir());
 
     app.handle_key(make_key(KeyCode::Char('H')));
     assert!(!app.is_home_scope);
-    assert_eq!(app.project_root, dir.path());
+    assert_eq!(app.project_root, project);
 
-    // --- Scenario 3: Ctrl+N / Ctrl+P Navigation ---
-    assert_eq!(app.selected_skill_index, 0);
+    assert_eq!(app.index(), 0);
     app.handle_key(make_ctrl_key(KeyCode::Char('n')));
-    assert_eq!(app.selected_skill_index, 1);
+    assert_eq!(app.index(), 1);
     app.handle_key(make_ctrl_key(KeyCode::Char('n')));
-    assert_eq!(app.selected_skill_index, 2);
+    assert_eq!(app.index(), 2);
     app.handle_key(make_ctrl_key(KeyCode::Char('p')));
-    assert_eq!(app.selected_skill_index, 1);
+    assert_eq!(app.index(), 1);
     app.handle_key(make_ctrl_key(KeyCode::Char('p')));
-    assert_eq!(app.selected_skill_index, 0);
-
-    // --- Scenario 4: Confirm each destination ---
-    app.selected_skill_index = 0; // alpha-skill
+    assert_eq!(app.index(), 0);
+}
+fn confirm_destinations(app: &mut App, project: &std::path::Path) {
+    assert_eq!(app.index(), 0);
     assert_eq!(app.filtered_skills()[0].targets.len(), 0);
 
     // Toggle Claude only
@@ -87,18 +105,16 @@ fn test_tui_full_interaction_scenarios() {
     assert!(app.overlay.is_none());
     app.handle_key(make_key(KeyCode::Right));
 
-    press(&mut app, ' ');
-    enter(&mut app);
-    press(&mut app, 'y');
-    enter(&mut app);
-    assert!(dir
-        .path()
+    press(app, ' ');
+    enter(app);
+    press(app, 'y');
+    enter(app);
+    assert!(project
         .join(".claude")
         .join("skills")
         .join("alpha-skill")
         .exists());
-    assert!(!dir
-        .path()
+    assert!(!project
         .join(".codex")
         .join("skills")
         .join("alpha-skill")
@@ -108,42 +124,40 @@ fn test_tui_full_interaction_scenarios() {
     app.handle_key(make_key(KeyCode::Char('x')));
     assert!(app.overlay.is_none());
     app.handle_key(make_key(KeyCode::Right));
-    press(&mut app, 'j');
-    press(&mut app, ' ');
-    enter(&mut app);
-    press(&mut app, 'y');
-    enter(&mut app);
-    assert!(dir
-        .path()
+    press(app, 'j');
+    press(app, ' ');
+    enter(app);
+    press(app, 'y');
+    enter(app);
+    assert!(project
         .join(".codex")
         .join("skills")
         .join("alpha-skill")
         .exists());
-
+}
+fn scroll_and_search(app: &mut App) {
     // In details, Emacs movement scrolls text without changing the selection.
-    press(&mut app, 'i');
-    let before = screen(&mut app, 80, 14);
-    ctrl(&mut app, 'n');
-    assert_ne!(screen(&mut app, 80, 14), before);
+    press(app, 'i');
+    let before = screen(app, 80, 14);
+    ctrl(app, 'n');
+    assert_ne!(screen(app, 80, 14), before);
     assert_eq!(app.preview_scroll, 1);
-    assert_eq!(app.selected_skill_index, 0);
-    ctrl(&mut app, 'p');
-    ctrl(&mut app, 'p');
-    assert_eq!(screen(&mut app, 80, 14), before);
-    assert_eq!(app.selected_skill_index, 0);
-    press(&mut app, 'i');
-    ctrl(&mut app, 'n');
-    assert_eq!(app.selected_skill_index, 1);
-    ctrl(&mut app, 'p');
+    assert_eq!(app.index(), 0);
+    ctrl(app, 'p');
+    ctrl(app, 'p');
+    assert_eq!(screen(app, 80, 14), before);
+    assert_eq!(app.index(), 0);
+    press(app, 'i');
+    ctrl(app, 'n');
+    assert_eq!(app.index(), 1);
+    ctrl(app, 'p');
 
-    // --- Scenario 5: Preview Scrolling ('J' / 'K') ---
     assert_eq!(app.preview_scroll, 0);
     app.handle_key(make_key(KeyCode::Char('J')));
     assert!(app.preview_scroll > 0);
     app.handle_key(make_key(KeyCode::Char('K')));
     assert_eq!(app.preview_scroll, 0);
 
-    // --- Scenario 6: Realtime Incremental Search with Ctrl+N ---
     app.handle_key(make_key(KeyCode::Char('/')));
     assert!(app.search_mode);
 
@@ -156,40 +170,11 @@ fn test_tui_full_interaction_scenarios() {
 
     // Navigate inside search mode with Ctrl+N
     app.handle_key(make_ctrl_key(KeyCode::Char('n')));
-    assert_eq!(app.selected_skill_index, 1);
+    assert_eq!(app.index(), 1);
 
     // Exit search mode
     app.handle_key(make_key(KeyCode::Enter));
     assert!(!app.search_mode);
-
-    // --- Scenario 7: Render Layouts (No Panics) ---
-    let backend = TestBackend::new(140, 45);
-    let mut terminal = Terminal::new(backend).unwrap();
-
-    app.active_tab = ActiveTab::Skills;
-    terminal
-        .draw(|f| agent_config_manager::tui::ui::render(f, &mut app))
-        .unwrap();
-
-    app.active_tab = ActiveTab::Mcp;
-    terminal
-        .draw(|f| agent_config_manager::tui::ui::render(f, &mut app))
-        .unwrap();
-
-    app.active_tab = ActiveTab::Plugins;
-    terminal
-        .draw(|f| agent_config_manager::tui::ui::render(f, &mut app))
-        .unwrap();
-
-    app.active_tab = ActiveTab::Doctor;
-    terminal
-        .draw(|f| agent_config_manager::tui::ui::render(f, &mut app))
-        .unwrap();
-
-    // --- Scenario 8: Exit Key ('q') ---
-    assert!(app.running);
-    app.handle_key(make_key(KeyCode::Char('q')));
-    assert!(!app.running);
 }
 
 mod common;
@@ -265,10 +250,11 @@ fn tui_deletion_preserves_partial_results_and_reports_failure() {
     fs::write(&blocked, "invalid = [").unwrap();
     app.handle_key(make_key(KeyCode::Char('d')));
     app.handle_key(make_key(KeyCode::Char('y')));
-    let message = app.status_message.as_deref().unwrap();
+    let message = result_text(&mut app);
     assert!(message.contains("Claude Code  解除しました"), "{message}");
     assert!(message.contains("Grok  失敗"), "{message}");
     assert!(message.contains("再試行の対象  Grok"), "{message}");
+    assert!(message.contains("Refresh: Error:"), "{message}");
     assert!(!fixture.project.join(".claude/skills/alpha").exists());
     assert_eq!(fs::read_to_string(blocked).unwrap(), "invalid = [");
 }
@@ -298,14 +284,10 @@ fn tui_empty_search_update_and_unconfigured_target_never_mutate() {
         &fixture.catalog.join("skills/alpha/SKILL.md"),
         "---\nname: alpha\ndescription: Changed upstream.\n---\nChanged",
     );
-    app.refresh();
+    app.refresh().unwrap();
     app.search_query = "does-not-exist".into();
     app.handle_key(make_key(KeyCode::Char('u')));
-    assert!(app
-        .status_message
-        .as_deref()
-        .unwrap()
-        .contains("選択できる項目"));
+    assert!(result_text(&mut app).contains("選択できる項目"));
     assert_eq!(fs::read(&destination).unwrap(), original);
 }
 
@@ -319,19 +301,15 @@ fn tui_update_and_doctor_errors_replace_stale_success_messages() {
     catalog_skill();
     let mut app = App::new(fixture.project.clone(), vec![TargetName::Grok]);
     write(&fixture.project.join(".grok/config.toml"), "invalid = [");
-    app.status_message = Some("Previous operation succeeded".into());
+    app.outcome = Some("Previous operation succeeded".into());
     press(&mut app, 'u');
     press(&mut app, 'y');
-    assert!(app
-        .status_message
-        .as_deref()
-        .unwrap()
-        .contains("失敗した処理  スキルの更新"));
+    assert!(result_text(&mut app).contains("失敗した処理  スキルの更新"));
     enter(&mut app);
     app.active_tab = ActiveTab::Doctor;
     app.handle_key(make_key(KeyCode::Char(' ')));
     app.handle_key(make_key(KeyCode::Char('y')));
-    let message = app.status_message.as_deref().unwrap();
+    let message = result_text(&mut app);
     assert!(message.contains("残っている警告・エラー"), "{message}");
     assert!(app.doctor_report.as_ref().unwrap().has_errors);
 }
@@ -365,11 +343,7 @@ fn tui_editor_selects_configured_target_and_preserves_disabled_state() {
     assert_eq!(json_file(&editor)["args"][0], "codex");
     fs::write(&editor, r#"{"command":"echo","args":["edited"]}"#).unwrap();
     app.complete_editor(&editor, Ok(()));
-    assert!(app
-        .status_message
-        .as_deref()
-        .unwrap()
-        .contains("Updated MCP echo on codex"));
+    assert!(result_text(&mut app).contains("Updated MCP echo on codex"));
     assert_eq!(
         toml_file(&codex)["mcp_servers"]["echo"]["args"][0],
         "edited"
@@ -407,11 +381,7 @@ fn tui_mcp_editor_rejects_invalid_or_concurrently_changed_recipes() {
     let file = app.pending_editor_file.take().unwrap();
     fs::write(&file, r#"{"command":"echo","argument_typo":["lost"]}"#).unwrap();
     app.complete_editor(&file, Ok(()));
-    assert!(app
-        .status_message
-        .as_deref()
-        .unwrap()
-        .contains("Unknown MCP recipe field"));
+    assert!(result_text(&mut app).contains("Unknown MCP recipe field"));
     assert_eq!(fs::read(&config).unwrap(), original);
     app.handle_key(make_key(KeyCode::Char('e')));
     let file = app.pending_editor_file.take().unwrap();
@@ -421,7 +391,7 @@ fn tui_mcp_editor_rejects_invalid_or_concurrently_changed_recipes() {
         "[mcp_servers.echo]\ncommand = 'echo'\nargs = ['concurrent edit']\n",
     );
     app.complete_editor(&file, Ok(()));
-    assert!(app.status_message.as_deref().unwrap().contains("conflict"));
+    assert!(result_text(&mut app).contains("conflict"));
     assert_eq!(
         toml_file(&config)["mcp_servers"]["echo"]["args"][0],
         "concurrent edit"
@@ -452,7 +422,7 @@ fn tui_inline_skill_preview_and_plugin_edit_respect_targets() {
             r#"{"name":"test","version":"1"}"#,
         );
     }
-    app.refresh();
+    app.refresh().unwrap();
     app.active_tab = ActiveTab::Plugins;
     app.handle_key(make_key(KeyCode::Char('e')));
     assert_eq!(
@@ -489,7 +459,7 @@ fn tui_native_plugin_failure_never_claims_uninstalled() {
     fixture.file("home/fail-provider", "fail");
     app.handle_key(make_key(KeyCode::Char('d')));
     app.handle_key(make_key(KeyCode::Char('y')));
-    let message = app.status_message.as_deref().unwrap();
+    let message = result_text(&mut app);
     assert!(message.contains("Codex  失敗"), "{message}");
     assert!(!message.contains("Codex  解除しました"), "{message}");
     assert!(app.plugins[0].enabled);
@@ -515,11 +485,7 @@ fn tui_claude_home_editor_delegates_and_failed_editor_does_not_apply() {
     let file = app.pending_editor_file.take().unwrap();
     fs::write(&file, r#"{"command":"echo","args":["cancelled"]}"#).unwrap();
     app.complete_editor(&file, Err(anyhow::anyhow!("editor failed")));
-    assert!(app
-        .status_message
-        .as_deref()
-        .unwrap()
-        .contains("editor failed"));
+    assert!(result_text(&mut app).contains("editor failed"));
     assert!(!fixture.home.join("calls.jsonl").exists());
     assert_eq!(
         json_file(&config)["mcpServers"]["echo"]["args"][0],
@@ -529,11 +495,7 @@ fn tui_claude_home_editor_delegates_and_failed_editor_does_not_apply() {
     let file = app.pending_editor_file.take().unwrap();
     fs::write(&file, r#"{"command":"echo","args":["applied"]}"#).unwrap();
     app.complete_editor(&file, Ok(()));
-    assert!(app
-        .status_message
-        .as_deref()
-        .unwrap()
-        .contains("Updated MCP echo on claude"));
+    assert!(result_text(&mut app).contains("Updated MCP echo on claude"));
     let calls = fs::read_to_string(fixture.home.join("calls.jsonl")).unwrap();
     assert!(calls.contains("add-json"));
     assert_eq!(
@@ -546,11 +508,7 @@ fn tui_claude_home_editor_delegates_and_failed_editor_does_not_apply() {
     let file = app.pending_editor_file.take().unwrap();
     fs::write(&file, r#"{"command":"echo","args":["failed apply"]}"#).unwrap();
     app.complete_editor(&file, Ok(()));
-    assert!(app
-        .status_message
-        .as_deref()
-        .unwrap()
-        .contains("Error editing"));
+    assert!(result_text(&mut app).contains("Error editing"));
     assert_eq!(
         json_file(&config)["mcpServers"]["echo"]["args"][0],
         "applied"
@@ -613,7 +571,7 @@ fn tui_repair_filesystem_failure_is_visible() {
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
     // Root can remove entries despite directory permissions; ordinary users exercise the failure.
     if fs::symlink_metadata(dir.join("dangling")).is_ok() {
-        let message = app.status_message.as_deref().unwrap();
+        let message = result_text(&mut app);
         assert!(message.contains("修復に失敗"), "{message}");
         assert!(!message.contains("修復済み"), "{message}");
     }
@@ -630,7 +588,7 @@ fn tui_home_scope_cannot_be_mislabelled_as_project() {
     app.handle_key(make_key(KeyCode::Char('H')));
     assert!(app.is_home_scope);
     assert_eq!(app.project_root, fixture.home);
-    assert!(app.status_message.unwrap().contains("プロジェクト内で acm"));
+    assert!(result_text(&mut app).contains("プロジェクト内で acm"));
 }
 
 #[test]
@@ -659,11 +617,7 @@ fn tui_plugin_update_failure_is_visible_and_preserves_catalog() {
     fs::write(&source, "invalid JSON").unwrap();
     press(&mut app, 'u');
     press(&mut app, 'y');
-    assert!(app
-        .status_message
-        .as_deref()
-        .unwrap()
-        .contains("プラグイン test の更新に失敗"));
+    assert!(result_text(&mut app).contains("プラグイン test の更新に失敗"));
     assert_eq!(fs::read(&catalog_manifest).unwrap(), before);
 }
 
@@ -690,11 +644,7 @@ fn tui_disabled_claude_recipe_can_be_edited_without_activation() {
     let file = app.pending_editor_file.take().unwrap();
     fs::write(&file, r#"{"command":"echo","args":["saved edit"]}"#).unwrap();
     app.complete_editor(&file, Ok(()));
-    assert!(app
-        .status_message
-        .as_deref()
-        .unwrap()
-        .contains("Updated MCP echo on claude"));
+    assert!(result_text(&mut app).contains("Updated MCP echo on claude"));
     assert_eq!(fs::read(fixture.home.join("calls.jsonl")).unwrap(), calls);
     assert!(json_file(&config)["mcpServers"].get("echo").is_none());
     let servers =
@@ -710,6 +660,20 @@ fn tui_disabled_claude_recipe_can_be_edited_without_activation() {
             .unwrap()[0],
         "saved edit"
     );
+}
+
+fn result_text(app: &mut App) -> String {
+    let was_open = app.overlay == Some(agent_config_manager::tui::app::Overlay::Result);
+    if !was_open {
+        press(app, '!');
+    }
+    assert!(app.overlay == Some(agent_config_manager::tui::app::Overlay::Result));
+    let text = screen(app, 120, 40);
+    assert!(text.contains("操作結果"));
+    if !was_open {
+        enter(app);
+    }
+    text
 }
 
 fn screen(app: &mut App, width: u16, height: u16) -> String {
@@ -934,7 +898,7 @@ fn batch_distributes_only_missing_pairs_across_searches() {
     let mut app = batch_fixture(&fixture, vec![TargetName::Claude, TargetName::Codex]);
     let existing = fixture.project.join(".claude/skills/alpha/SKILL.md");
     write(&existing, "local edits");
-    app.refresh();
+    app.refresh().unwrap();
     press(&mut app, ' ');
     press(&mut app, '/');
     for c in "beta".chars() {
@@ -1057,7 +1021,7 @@ fn skill_batch_diff_update_removal_and_durable_undo() {
             &format!("---\nname: {name}\ndescription: Test skill.\n---\nChanged {name}"),
         );
     }
-    app.refresh();
+    app.refresh().unwrap();
     mark_two(&mut app);
     press(&mut app, 'u');
     press(&mut app, 'a');
@@ -1096,7 +1060,7 @@ fn skill_batch_diff_update_removal_and_durable_undo() {
     write(&copy, "manually changed");
     press(&mut app, 'z');
     press(&mut app, 'y');
-    assert!(app.status_message.as_ref().unwrap().contains("失敗"));
+    assert!(result_text(&mut app).contains("失敗"));
     assert_eq!(fs::read_to_string(&copy).unwrap(), "manually changed");
     assert!(!fixture.project.join(".claude/skills/alpha").exists());
 }
@@ -1116,7 +1080,7 @@ fn review_detects_edits_between_preview_and_commit() {
     let original = fs::read_to_string(&copy).unwrap();
     let source = fixture.catalog.join("skills/alpha/SKILL.md");
     write(&source, &format!("{original}\npreview"));
-    app.refresh();
+    app.refresh().unwrap();
     press(&mut app, 'u');
     write(&source, &format!("{original}\nlater"));
     press(&mut app, 'y');
@@ -1252,14 +1216,14 @@ fn registry_review_and_undo_do_not_overwrite_later_changes() {
     enter(&mut app);
     write(&config, "[skills]\ndisabled = ['other']\n");
     press(&mut app, 'y');
-    assert!(app.status_message.as_ref().unwrap().contains("失敗"));
+    assert!(result_text(&mut app).contains("失敗"));
     assert_eq!(toml_file(&config)["skills"]["disabled"][0], "other");
     enter(&mut app);
     enter(&mut app);
     press(&mut app, 'a');
     enter(&mut app);
     press(&mut app, 'y');
-    assert!(!app.status_message.as_ref().unwrap().contains("失敗"));
+    assert!(!result_text(&mut app).contains("失敗"));
     enter(&mut app);
     assert_eq!(
         toml_file(&config)["skills"]["disabled"],
@@ -1383,4 +1347,32 @@ fn tui_reloads_skill_text_on_refresh_and_selection_change() {
     assert!(screen(&mut app, 100, 30).contains("New body"));
     press(&mut app, 'j');
     assert!(screen(&mut app, 100, 30).contains("Second content"));
+}
+
+#[test]
+fn successful_editor_paths_cannot_signal_failure_or_split_the_result() {
+    let _lock = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    let _env = IsolatedEnvironment::new(&f);
+    let mut app = App::new(f.project.clone(), vec![TargetName::Codex]);
+    app.complete_editor(std::path::Path::new("Error; failed.md"), Ok(()));
+    let text = result_text(&mut app);
+    assert!(!text.contains("失敗した処理があります"), "{text}");
+    assert!(text.contains("Error; failed.md"), "{text}");
+}
+
+#[test]
+fn editor_failure_shows_warning_and_redacts_sensitive_details() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    let _env = IsolatedEnvironment::new(&f);
+    let mut app = App::new(f.project.clone(), vec![TargetName::Codex]);
+    app.complete_editor(
+        std::path::Path::new("example.md"),
+        Err(anyhow::anyhow!("token=fixture-hidden")),
+    );
+    let text = result_text(&mut app);
+    assert!(text.contains("失敗した処理があります"));
+    assert!(text.contains("[REDACTED]"));
+    assert!(!text.contains("fixture-hidden"));
 }

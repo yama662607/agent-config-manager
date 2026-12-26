@@ -1,6 +1,4 @@
-pub use super::sanitize_server_key;
 use crate::storage::atomic_write;
-use crate::types::{McpRecipe, TargetName};
 use anyhow::{bail, Context};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -26,22 +24,6 @@ pub fn get_mcp_servers<P: AsRef<Path>>(
         );
     }
     Ok(result)
-}
-
-pub fn add_mcp_to_config<P: AsRef<Path>>(
-    path: P,
-    name: &str,
-    recipe: &McpRecipe,
-) -> anyhow::Result<String> {
-    super::add_mcp_to_config(TargetName::DeepSeek, path, name, recipe)
-}
-
-pub fn remove_mcp_from_config<P: AsRef<Path>>(path: P, name: &str) -> anyhow::Result<()> {
-    super::remove_mcp_from_config(TargetName::DeepSeek, path, name)
-}
-
-pub fn set_mcp_enabled<P: AsRef<Path>>(path: P, name: &str, enabled: bool) -> anyhow::Result<()> {
-    super::set_mcp_enabled(TargetName::DeepSeek, path, name, enabled)
 }
 
 fn read_patch_list(path: &Path) -> anyhow::Result<Vec<serde_yaml::Value>> {

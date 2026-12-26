@@ -1074,16 +1074,6 @@ pub fn plugin_update_options(
     })
 }
 
-pub fn plugin_update_all(
-    root: &Path,
-    targets: &[TargetName],
-) -> anyhow::Result<Vec<PluginUpdateResult>> {
-    catalog_plugin_ids()?
-        .iter()
-        .map(|id| plugin_update(root, id, targets))
-        .collect()
-}
-
 pub fn plugin_repair(apply: bool) -> anyhow::Result<Value> {
     let mut reports = Vec::new();
     for id in catalog_plugin_ids()? {

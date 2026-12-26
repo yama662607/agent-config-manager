@@ -1,6 +1,3 @@
-pub mod antigravity;
-pub mod claude;
-pub mod codex;
 pub mod deepseek;
 pub mod grok;
 
@@ -469,35 +466,6 @@ pub fn add_mcp_to_config<P: AsRef<Path>>(
         write_value(&saved_path, &saved)?;
     }
     Ok(key)
-}
-
-pub fn edit_mcp_in_config(
-    target: TargetName,
-    path: &Path,
-    name: &str,
-    patch: &McpRecipe,
-) -> anyhow::Result<()> {
-    let configured = raw_servers(target, path)?;
-    let key = resolve_key(&configured, name);
-    let previous = configured
-        .get(&key)
-        .with_context(|| format!("MCP server not configured: {name}"))?;
-    let mut recipe = serde_json::to_value(recipe_from_native(previous)?)?;
-    if patch.command.is_some() {
-        recipe.as_object_mut().unwrap().remove("url");
-    }
-    if patch.url.is_some() {
-        for field in ["command", "args"] {
-            recipe.as_object_mut().unwrap().remove(field);
-        }
-    }
-    recipe
-        .as_object_mut()
-        .unwrap()
-        .extend(serde_json::to_value(patch)?.as_object().unwrap().clone());
-    let recipe: McpRecipe = serde_json::from_value(recipe)?;
-    add_mcp_to_config(target, path, &key, &recipe)?;
-    Ok(())
 }
 
 /// Replace an observed recipe without changing its enabled state or losing concurrent edits.

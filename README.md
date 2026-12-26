@@ -274,6 +274,7 @@ Use Bash, stable Rust with rustfmt and Clippy, Python 3 for the test fixtures, a
 ```sh
 scripts/dev.sh run --help
 scripts/dev.sh fmt
+scripts/verify.sh case environment_test fixture_restores_environment_after_unwinding
 scripts/verify.sh test --test migration_test invalid_skill_metadata
 scripts/verify.sh check     # formatting, Clippy, Rust tests, package and public checks
 scripts/verify.sh smoke     # build, stage, pack, extract and exercise the launcher

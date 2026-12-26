@@ -5,10 +5,9 @@ use agent_config_manager::types::TargetName;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
-use std::sync::Mutex;
-use tempfile::tempdir;
-
-static TUI_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub mod common;
+use common::{json_file, toml_file, write, Fixture};
+use std::fs;
 
 fn make_key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -20,17 +19,8 @@ fn make_ctrl_key(code: KeyCode) -> KeyEvent {
 
 #[test]
 fn test_tui_full_interaction_scenarios() {
-    let _guard = TUI_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-
-    let _restore = IsolatedEnvironment::capture();
-    let dir = tempdir().unwrap();
-    let test_home = tempdir().unwrap();
-    std::env::set_var("HOME", test_home.path());
-    std::env::set_var("USERPROFILE", test_home.path());
-    let cat_dir = tempdir().unwrap();
-    std::env::set_var("ACM_CATALOG_DIR", cat_dir.path().to_str().unwrap());
+    let fixture = Fixture::new();
+    let _env = fixture.isolate();
 
     // Populate catalog with skills
     add_skill("alpha-skill", "---\nname: alpha-skill\ndescription: Alpha description\n---\n# Header\nLine 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8\nLine 9\nLine 10").unwrap();
@@ -51,10 +41,10 @@ fn test_tui_full_interaction_scenarios() {
         TargetName::Antigravity,
         TargetName::Grok,
     ];
-    let mut app = App::new(dir.path().to_path_buf(), targets);
+    let mut app = App::new(fixture.project.clone(), targets);
 
-    exercise_navigation(&mut app, dir.path());
-    confirm_destinations(&mut app, dir.path());
+    exercise_navigation(&mut app, &fixture.project);
+    confirm_destinations(&mut app, &fixture.project);
     scroll_and_search(&mut app);
     for (key, label) in [
         ('1', "スキル"),
@@ -177,55 +167,6 @@ fn scroll_and_search(app: &mut App) {
     assert!(!app.search_mode());
 }
 
-mod common;
-use common::{json_file, toml_file, write, Fixture};
-use std::ffi::OsString;
-use std::fs;
-
-struct IsolatedEnvironment(Vec<(&'static str, Option<OsString>)>);
-impl IsolatedEnvironment {
-    fn capture() -> Self {
-        let keys = [
-            "HOME",
-            "USERPROFILE",
-            "ACM_CATALOG_DIR",
-            "PATH",
-            "CODEX_HOME",
-            "CLAUDE_CONFIG_DIR",
-        ];
-        let original = keys
-            .into_iter()
-            .map(|key| (key, std::env::var_os(key)))
-            .collect();
-        Self(original)
-    }
-    fn new(fixture: &Fixture) -> Self {
-        let original = Self::capture();
-        std::env::set_var("HOME", &fixture.home);
-        std::env::set_var("USERPROFILE", &fixture.home);
-        std::env::set_var("ACM_CATALOG_DIR", &fixture.catalog);
-        std::env::remove_var("CODEX_HOME");
-        std::env::remove_var("CLAUDE_CONFIG_DIR");
-        original
-    }
-    #[cfg(unix)]
-    fn providers(&self, fixture: &Fixture) {
-        let mut paths = vec![fixture.providers()];
-        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-        std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
-    }
-}
-impl Drop for IsolatedEnvironment {
-    fn drop(&mut self) {
-        for (key, value) in &self.0 {
-            match value {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
-    }
-}
-
 fn catalog_skill() {
     add_skill(
         "alpha",
@@ -236,11 +177,8 @@ fn catalog_skill() {
 
 #[test]
 fn tui_deletion_preserves_partial_results_and_reports_failure() {
-    let _lock = TUI_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     catalog_skill();
     let targets = vec![TargetName::Claude, TargetName::Grok];
     agent_config_manager::core::skill::skill_add(&fixture.project, "alpha", &targets, None)
@@ -261,11 +199,8 @@ fn tui_deletion_preserves_partial_results_and_reports_failure() {
 
 #[test]
 fn tui_empty_search_update_and_unconfigured_target_never_mutate() {
-    let _lock = TUI_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     catalog_skill();
     let mut app = App::new(fixture.project.clone(), vec![TargetName::Codex]);
     app.handle_key(make_key(KeyCode::Char('c')));
@@ -293,11 +228,8 @@ fn tui_empty_search_update_and_unconfigured_target_never_mutate() {
 
 #[test]
 fn tui_update_and_doctor_errors_replace_stale_success_messages() {
-    let _lock = TUI_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     catalog_skill();
     let mut app = App::new(fixture.project.clone(), vec![TargetName::Grok]);
     write(&fixture.project.join(".grok/config.toml"), "invalid = [");
@@ -316,11 +248,8 @@ fn tui_update_and_doctor_errors_replace_stale_success_messages() {
 
 #[test]
 fn tui_editor_selects_configured_target_and_preserves_disabled_state() {
-    let _lock = TUI_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     write(
         &fixture.project.join(".mcp.json"),
         r#"{"mcpServers":{"echo":{"command":"echo","args":["claude"]}}}"#,
@@ -364,11 +293,8 @@ fn tui_editor_selects_configured_target_and_preserves_disabled_state() {
 
 #[test]
 fn tui_mcp_editor_rejects_invalid_or_concurrently_changed_recipes() {
-    let _lock = TUI_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let config = fixture.project.join(".codex/config.toml");
     write(
         &config,
@@ -400,11 +326,8 @@ fn tui_mcp_editor_rejects_invalid_or_concurrently_changed_recipes() {
 
 #[test]
 fn tui_inline_skill_preview_and_plugin_edit_respect_targets() {
-    let _lock = TUI_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let skill = fixture.project.join(".codex/skills/inline/SKILL.md");
     write(
         &skill,
@@ -436,12 +359,9 @@ fn tui_inline_skill_preview_and_plugin_edit_respect_targets() {
 #[cfg(unix)]
 #[test]
 fn tui_native_plugin_failure_never_claims_uninstalled() {
-    let _lock = TUI_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
-    let env = IsolatedEnvironment::new(&fixture);
-    env.providers(&fixture);
+    let env = fixture.isolate();
+    env.providers();
     let plugin = fixture.file(
         "source/.codex-plugin/plugin.json",
         r#"{"name":"test","version":"1.0"}"#,
@@ -468,12 +388,9 @@ fn tui_native_plugin_failure_never_claims_uninstalled() {
 #[cfg(unix)]
 #[test]
 fn tui_claude_home_editor_delegates_and_failed_editor_does_not_apply() {
-    let _lock = TUI_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
-    let env = IsolatedEnvironment::new(&fixture);
-    env.providers(&fixture);
+    let env = fixture.isolate();
+    env.providers();
     let config = fixture.home.join(".claude.json");
     write(
         &config,
@@ -521,6 +438,7 @@ fn external_editor_checks_exit_status_spawn_errors_and_quoted_arguments() {
     use agent_config_manager::tui::app::run_external_editor;
     use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new();
+    let _env = fixture.isolate();
     let file = fixture.temp.path().join("file with spaces.json");
     let editor = fixture.file(
         "editor with spaces",
@@ -555,11 +473,8 @@ fn external_editor_checks_exit_status_spawn_errors_and_quoted_arguments() {
 #[test]
 fn tui_repair_filesystem_failure_is_visible() {
     use std::os::unix::fs::{symlink, PermissionsExt};
-    let _lock = TUI_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let dir = fixture.project.join(".codex/skills");
     fs::create_dir_all(&dir).unwrap();
     symlink(fixture.temp.path().join("missing"), dir.join("dangling")).unwrap();
@@ -579,11 +494,8 @@ fn tui_repair_filesystem_failure_is_visible() {
 
 #[test]
 fn tui_home_scope_cannot_be_mislabelled_as_project() {
-    let _lock = TUI_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let mut app = App::new(fixture.home.clone(), vec![TargetName::Codex]);
     app.handle_key(make_key(KeyCode::Char('H')));
     assert!(app.is_home_scope);
@@ -593,11 +505,8 @@ fn tui_home_scope_cannot_be_mislabelled_as_project() {
 
 #[test]
 fn tui_plugin_update_failure_is_visible_and_preserves_catalog() {
-    let _lock = TUI_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let source = fixture.file(
         "source/.codex-plugin/plugin.json",
         r#"{"name":"test","version":"1.0"}"#,
@@ -624,12 +533,9 @@ fn tui_plugin_update_failure_is_visible_and_preserves_catalog() {
 #[cfg(unix)]
 #[test]
 fn tui_disabled_claude_recipe_can_be_edited_without_activation() {
-    let _lock = TUI_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let fixture = Fixture::new();
-    let env = IsolatedEnvironment::new(&fixture);
-    env.providers(&fixture);
+    let env = fixture.isolate();
+    env.providers();
     let config = fixture.home.join(".claude.json");
     write(
         &config,
@@ -707,9 +613,8 @@ fn press(app: &mut App, c: char) {
 
 #[test]
 fn emacs_query_editor_handles_multibyte_input_and_tab_local_state() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     catalog_skill();
     let mut app = App::new(fixture.project.clone(), vec![TargetName::Claude]);
     ctrl(&mut app, 's');
@@ -749,9 +654,8 @@ fn emacs_query_editor_handles_multibyte_input_and_tab_local_state() {
 
 #[test]
 fn review_is_modal_cancellable_and_can_apply_to_only_one_target() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     catalog_skill();
     let mut app = App::new(
         fixture.project.clone(),
@@ -795,9 +699,8 @@ fn enter(app: &mut App) {
 
 #[test]
 fn mixed_changes_wait_for_confirmation() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     catalog_skill();
     agent_config_manager::core::skill::skill_add(
         &fixture.project,
@@ -830,9 +733,8 @@ fn mixed_changes_wait_for_confirmation() {
 #[test]
 fn doctor_supports_paging_filtering_and_narrow_layouts() {
     use agent_config_manager::core::doctor::{CheckStatus, DiagnosticCheck, DiagnosticReport};
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let mut app = App::new(fixture.project.clone(), vec![TargetName::Claude]);
     app.active_tab = ActiveTab::Doctor;
     app.doctor_report = Some(DiagnosticReport {
@@ -892,9 +794,8 @@ fn batch_fixture(fixture: &Fixture, targets: Vec<TargetName>) -> App {
 
 #[test]
 fn batch_distributes_only_missing_pairs_across_searches() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let mut app = batch_fixture(&fixture, vec![TargetName::Claude, TargetName::Codex]);
     let existing = fixture.project.join(".claude/skills/alpha/SKILL.md");
     write(&existing, "local edits");
@@ -933,9 +834,8 @@ fn batch_distributes_only_missing_pairs_across_searches() {
 
 #[test]
 fn batch_select_all_cancels_and_clears_on_scope_change() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let mut app = batch_fixture(&fixture, vec![TargetName::Claude, TargetName::Codex]);
     press(&mut app, 'a');
     enter(&mut app);
@@ -956,9 +856,8 @@ fn batch_select_all_cancels_and_clears_on_scope_change() {
 
 #[test]
 fn batch_preserves_late_files_and_reports_partial_failure() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let mut app = batch_fixture(&fixture, vec![TargetName::Claude, TargetName::Grok]);
     press(&mut app, ' ');
     enter(&mut app);
@@ -1002,9 +901,8 @@ fn confirm_batch(app: &mut App, action: char) {
 
 #[test]
 fn skill_batch_diff_update_removal_and_durable_undo() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let targets = vec![TargetName::Claude, TargetName::Codex];
     let mut app = batch_fixture(&fixture, targets.clone());
     mark_two(&mut app);
@@ -1086,9 +984,8 @@ fn skill_batch_diff_update_removal_and_durable_undo() {
 
 #[test]
 fn review_detects_edits_between_preview_and_commit() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let mut app = batch_fixture(&fixture, vec![TargetName::Codex]);
     enter(&mut app);
     press(&mut app, ' ');
@@ -1113,9 +1010,8 @@ fn review_detects_edits_between_preview_and_commit() {
 
 #[test]
 fn sets_description_and_matrix_position_survive_restart() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let targets = vec![TargetName::Claude, TargetName::Codex];
     let mut app = batch_fixture(&fixture, targets.clone());
     mark_two(&mut app);
@@ -1158,9 +1054,8 @@ fn sets_description_and_matrix_position_survive_restart() {
 #[cfg(unix)]
 #[test]
 fn home_link_and_registry_undo_preserve_payload_and_unknown_configuration() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     catalog_skill();
     let config = fixture.home.join(".grok/config.toml");
     write(&config, "# keep\nunrelated = 42\n");
@@ -1196,9 +1091,8 @@ fn home_link_and_registry_undo_preserve_payload_and_unknown_configuration() {
 #[test]
 fn mouse_clicks_follow_layout_and_wheel_scrolls_details() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let mut app = batch_fixture(&fixture, vec![TargetName::Claude, TargetName::Codex]);
     let click = MouseEventKind::Down(MouseButton::Left);
     let event = |column, row, kind| MouseEvent {
@@ -1224,9 +1118,8 @@ fn mouse_clicks_follow_layout_and_wheel_scrolls_details() {
 
 #[test]
 fn registry_review_and_undo_do_not_overwrite_later_changes() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     let mut app = batch_fixture(&fixture, vec![TargetName::Grok]);
     let config = fixture.project.join(".grok/config.toml");
     press(&mut app, 'a');
@@ -1256,8 +1149,8 @@ fn registry_review_and_undo_do_not_overwrite_later_changes() {
 
 #[test]
 fn tui_enables_missing_mcp_from_catalog_without_copying_local_changes() {
-    let _lock = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
+    let _env = fixture.isolate();
     fixture.ok(&[
         "-g",
         "mcp",
@@ -1267,7 +1160,6 @@ fn tui_enables_missing_mcp_from_catalog_without_copying_local_changes() {
         "other",
     ]);
     fixture.ok(&["-g", "mcp", "add", "echo", "--command", "catalog"]);
-    let _env = IsolatedEnvironment::new(&fixture);
     let claude = fixture.project.join(".mcp.json");
     write(&claude, r#"{"mcpServers":{"echo":{"command":"local"}}}"#);
     let mut app = App::new(
@@ -1293,10 +1185,9 @@ fn tui_enables_missing_mcp_from_catalog_without_copying_local_changes() {
 
 #[test]
 fn tui_warns_about_ignored_project_mcp_config() {
-    let _lock = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
+    let _env = f.isolate();
     f.ok(&["-g", "mcp", "add", "echo", "--command", "catalog"]);
-    let _env = IsolatedEnvironment::new(&f);
     write(
         &f.project.join(".mcp.json"),
         r#"{"mcpServers":{"echo":{"command":"local"}}}"#,
@@ -1324,9 +1215,8 @@ fn tui_warns_about_ignored_project_mcp_config() {
 #[cfg(unix)]
 #[test]
 fn tui_selects_the_filtered_doctor_repair_report() {
-    let _lock = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
-    let _env = IsolatedEnvironment::new(&f);
+    let _env = f.isolate();
     let link = f.project.join(".codex/skills/lostlink");
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(f.temp.path().join("missing"), &link).unwrap();
@@ -1346,9 +1236,8 @@ fn tui_selects_the_filtered_doctor_repair_report() {
 
 #[test]
 fn tui_reloads_skill_text_on_refresh_and_selection_change() {
-    let _lock = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
-    let _env = IsolatedEnvironment::new(&f);
+    let _env = f.isolate();
     catalog_skill();
     add_skill(
         "beta",
@@ -1370,9 +1259,8 @@ fn tui_reloads_skill_text_on_refresh_and_selection_change() {
 
 #[test]
 fn successful_editor_paths_cannot_signal_failure_or_split_the_result() {
-    let _lock = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
-    let _env = IsolatedEnvironment::new(&f);
+    let _env = f.isolate();
     let mut app = App::new(f.project.clone(), vec![TargetName::Codex]);
     app.complete_editor(std::path::Path::new("Error; failed.md"), Ok(()));
     let text = result_text(&mut app);
@@ -1382,9 +1270,8 @@ fn successful_editor_paths_cannot_signal_failure_or_split_the_result() {
 
 #[test]
 fn editor_failure_shows_warning_and_redacts_sensitive_details() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
-    let _env = IsolatedEnvironment::new(&f);
+    let _env = f.isolate();
     let mut app = App::new(f.project.clone(), vec![TargetName::Codex]);
     app.complete_editor(
         std::path::Path::new("example.md"),
@@ -1398,9 +1285,8 @@ fn editor_failure_shows_warning_and_redacts_sensitive_details() {
 
 #[test]
 fn help_and_cancel_restore_the_original_pane_and_selection() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let fixture = Fixture::new();
-    let _env = IsolatedEnvironment::new(&fixture);
+    let _env = fixture.isolate();
     catalog_skill();
     add_skill(
         "beta",
@@ -1437,9 +1323,8 @@ fn help_and_cancel_restore_the_original_pane_and_selection() {
 
 #[test]
 fn confirming_an_update_from_details_keeps_the_skill_body_visible() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
-    let _env = IsolatedEnvironment::new(&f);
+    let _env = f.isolate();
     catalog_skill();
     let mut app = App::new(f.project.clone(), vec![TargetName::Codex]);
     press(&mut app, 'i');
@@ -1452,9 +1337,8 @@ fn confirming_an_update_from_details_keeps_the_skill_body_visible() {
 
 #[test]
 fn direct_tab_selection_highlights_the_first_configured_server() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
-    let _env = IsolatedEnvironment::new(&f);
+    let _env = f.isolate();
     write(
         &f.project.join(".mcp.json"),
         r#"{"mcpServers":{"demo":{"command":"echo"}}}"#,
@@ -1468,9 +1352,8 @@ fn direct_tab_selection_highlights_the_first_configured_server() {
 
 #[test]
 fn changed_history_blocks_undo_before_any_destination_is_touched() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
-    let _env = IsolatedEnvironment::new(&f);
+    let _env = f.isolate();
     let mut app = batch_fixture(&f, vec![TargetName::Codex]);
     mark_two(&mut app);
     enter(&mut app);
@@ -1500,9 +1383,8 @@ fn changed_history_blocks_undo_before_any_destination_is_touched() {
 
 #[test]
 fn saving_a_set_refuses_a_name_taken_while_the_dialog_is_open() {
-    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let f = Fixture::new();
-    let _env = IsolatedEnvironment::new(&f);
+    let _env = f.isolate();
     let mut app = batch_fixture(&f, vec![TargetName::Codex]);
     mark_two(&mut app);
     press(&mut app, 's');

@@ -7,22 +7,33 @@ use agent_config_manager::core::skill::{
 use agent_config_manager::paths::{get_catalog_skill_dir, get_catalog_skills_dir};
 use agent_config_manager::types::TargetName;
 use std::fs;
-use std::sync::Mutex;
+pub mod common;
+use common::Fixture;
 use tempfile::tempdir;
-
-static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn test_all_skill_and_catalog_operations() {
-    let _guard = TEST_LOCK.lock().unwrap();
+    let keys = [
+        "HOME",
+        "USERPROFILE",
+        "ACM_CATALOG_DIR",
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "PATH",
+    ];
+    let original = keys.map(std::env::var_os);
+    exercise_skill_and_catalog_operations();
+    assert!(
+        keys.map(std::env::var_os) == original,
+        "test environment leaked"
+    );
+}
+
+fn exercise_skill_and_catalog_operations() {
+    let fixture = Fixture::new();
+    let _environment = fixture.isolate();
 
     // 1. Skill Catalog CRUD
-    let test_home = tempdir().unwrap();
-    std::env::set_var("HOME", test_home.path());
-    std::env::set_var("USERPROFILE", test_home.path());
-    let catalog_dir = tempdir().unwrap();
-    std::env::set_var("ACM_CATALOG_DIR", catalog_dir.path().to_str().unwrap());
-
     let content = r#"---
 name: test-skill
 description: A test skill for verifying catalog operations.

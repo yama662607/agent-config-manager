@@ -1,4 +1,4 @@
-mod common;
+pub mod common;
 use agent_config_manager::core::redact::{redact_text, redact_value};
 use common::*;
 use serde_json::{json, Value};

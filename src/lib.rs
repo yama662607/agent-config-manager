@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod catalog;
 pub mod cli;
 pub mod core;
+pub mod error;
 pub mod paths;
 pub mod providers;
 pub mod storage;

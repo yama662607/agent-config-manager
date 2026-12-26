@@ -1,6 +1,7 @@
 use super::*;
 use crate::catalog::store::{get_mcp, list_mcps, remove_mcp};
 use crate::core::mcp::*;
+use crate::error::ErrorCode;
 use crate::types::{McpRecipe, TransportType};
 
 fn recipe(id: &str, args: &RecipeArgs, base: Option<McpRecipe>) -> anyhow::Result<McpRecipe> {
@@ -93,7 +94,9 @@ pub fn run(ctx: &ContextOptions, args: McpArgs) -> anyhow::Result<()> {
         }
         McpSubcommands::Show { id } => {
             if ctx.catalog {
-                ctx.output(get_mcp(&id)?.context("MCP not found in catalog")?)
+                ctx.output(
+                    get_mcp(&id)?.context(ErrorCode::NotFound.says("MCP not found in catalog"))?,
+                )
             } else {
                 ctx.output(
                     get_mcp_workspace_status(ctx.root()?, &ctx.targets)?
@@ -126,7 +129,8 @@ pub fn run(ctx: &ContextOptions, args: McpArgs) -> anyhow::Result<()> {
         }
         McpSubcommands::Edit { id, recipe: args } => {
             if ctx.catalog {
-                let old = get_mcp(&id)?.context("MCP not found in catalog")?;
+                let old =
+                    get_mcp(&id)?.context(ErrorCode::NotFound.says("MCP not found in catalog"))?;
                 catalog_recipe(&id, &recipe(&id, &args, Some(old.recipe))?, None, None)?;
             } else {
                 let root = ctx.root()?;
@@ -163,7 +167,7 @@ pub fn run(ctx: &ContextOptions, args: McpArgs) -> anyhow::Result<()> {
         McpSubcommands::Remove { id } => {
             if ctx.catalog {
                 if !remove_mcp(&id)? {
-                    bail!("MCP {id} not found in catalog");
+                    bail!(ErrorCode::NotFound.says(format!("MCP {id} not found in catalog")));
                 }
             } else {
                 let root = ctx.root()?;
@@ -270,13 +274,19 @@ fn preview(ctx: &ContextOptions, command: &McpSubcommands) -> anyhow::Result<()>
                 )
             }
             McpSubcommands::Edit { id, recipe: args } => {
-                let old = get_mcp(id)?.context("MCP not found in catalog")?.recipe;
+                let old = get_mcp(id)?
+                    .context(ErrorCode::NotFound.says("MCP not found in catalog"))?
+                    .recipe;
                 let value = recipe(id, args, Some(old.clone()))?;
                 (id, serde_json::to_value(old)?, serde_json::to_value(value)?)
             }
             McpSubcommands::Remove { id } => (
                 id,
-                serde_json::to_value(get_mcp(id)?.context("MCP not found in catalog")?.recipe)?,
+                serde_json::to_value(
+                    get_mcp(id)?
+                        .context(ErrorCode::NotFound.says("MCP not found in catalog"))?
+                        .recipe,
+                )?,
                 Value::Null,
             ),
             _ => bail!("This operation requires a provider scope"),

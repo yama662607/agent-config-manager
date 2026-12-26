@@ -1,4 +1,5 @@
 //! Locked read-modify-write operations and durable same-directory replacement.
+use crate::error::ErrorCode;
 use anyhow::{bail, Context};
 use fs2::FileExt;
 use serde_json::{Map, Value};
@@ -26,7 +27,8 @@ impl FileLock {
                 Ok(()) => return Ok(Self(file)),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
-                        bail!("Timed out waiting for {}", path.display());
+                        bail!(ErrorCode::Timeout
+                            .says(format!("Timed out waiting for {}", path.display())));
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }

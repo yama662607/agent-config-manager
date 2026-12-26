@@ -1,4 +1,5 @@
 //! Child processes that cannot hang, prompt, or return unlimited output.
+use crate::error::ErrorCode;
 use anyhow::{bail, Context};
 use std::io::Read;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -125,7 +126,10 @@ fn wait(
             (_, out, err) => (stdout, stderr) = (out, err),
         }
         if Instant::now() >= deadline {
-            bail!("{label} command timed out after {} ms", timeout.as_millis());
+            bail!(ErrorCode::Timeout.says(format!(
+                "{label} command timed out after {} ms",
+                timeout.as_millis()
+            )));
         }
         std::thread::sleep(Duration::from_millis(10));
     }

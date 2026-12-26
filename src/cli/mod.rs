@@ -4,6 +4,7 @@ mod plugin;
 mod skill;
 use crate::core::operations::{error_code, OperationFailure, OperationReport};
 use crate::core::redact::redact_text;
+use crate::error::ErrorCode;
 use crate::paths::*;
 use crate::types::TargetName;
 use anyhow::{bail, Context};
@@ -345,5 +346,5 @@ pub fn metadata_block(path: &std::path::Path, key: &str) -> anyhow::Result<Value
 }
 pub fn expect_catalog_skill(id: &str) -> anyhow::Result<crate::types::SkillCatalogEntry> {
     crate::catalog::store::get_skill(id)?
-        .with_context(|| format!("Skill {id} not found in catalog"))
+        .with_context(|| ErrorCode::NotFound.says(format!("Skill {id} not found in catalog")))
 }

@@ -1,6 +1,7 @@
 pub mod deepseek;
 pub mod grok;
 
+use crate::error::ErrorCode;
 use crate::paths::{get_disabled_mcps_dir, home_dir};
 use crate::storage::{object_at, read_value, update_value, write_value, FileLock};
 use crate::types::{McpRecipe, TargetName, TransportType};
@@ -448,7 +449,9 @@ pub fn replace_mcp_recipe(
     let _operation = FileLock::acquire(&operation_lock(path))?;
     let current = get_mcp_servers(target, path)?;
     if current.get(key) != Some(expected) {
-        bail!("MCP conflict: {key} changed since it was inspected; refresh before editing");
+        bail!(ErrorCode::Conflict.says(format!(
+            "MCP conflict: {key} changed since it was inspected; refresh before editing"
+        )));
     }
     let configured = raw_servers(target, path)?;
     let saved_path = disabled_path(path);

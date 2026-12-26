@@ -5,6 +5,7 @@ use crate::core::placement::{
     SkillPlacementMode,
 };
 use crate::core::validate::validate_skill_name;
+use crate::error::ErrorCode;
 use crate::paths::{
     get_agent_mcp_config_path, get_agent_skills_dir, get_catalog_skill_dir, get_catalog_skills_dir,
     get_skill_path, home_dir,
@@ -187,7 +188,7 @@ pub fn preview_skill_add<P: AsRef<Path>>(
     let root = project_root.as_ref();
     let source = get_catalog_skill_dir(skill_id);
     if !source.join("SKILL.md").is_file() {
-        anyhow::bail!("Skill {skill_id} not found in catalog");
+        anyhow::bail!(ErrorCode::NotFound.says(format!("Skill {skill_id} not found in catalog")));
     }
     let mode = placement.unwrap_or_else(|| default_placement_mode(root));
     let mut plans = Vec::new();
@@ -225,10 +226,10 @@ pub fn skill_add_with_options<P: AsRef<Path>>(
     let root = project_root.as_ref();
     let source_dir = get_catalog_skill_dir(skill_id);
     if !source_dir.exists() {
-        anyhow::bail!(
+        anyhow::bail!(ErrorCode::NotFound.says(format!(
             "Skill '{}' not found in catalog. Use `acm skill link` or `acm skill install` first.",
             skill_id
-        );
+        )));
     }
 
     let mode = placement.unwrap_or_else(|| default_placement_mode(root));
@@ -302,7 +303,9 @@ fn reject_skill_conflicts(preview: &serde_json::Value) -> anyhow::Result<()> {
         })
         .collect();
     if !conflicts.is_empty() {
-        anyhow::bail!("Skill update conflicts: {}", conflicts.join("; "));
+        anyhow::bail!(
+            ErrorCode::Conflict.says(format!("Skill update conflicts: {}", conflicts.join("; ")))
+        );
     }
     Ok(())
 }
@@ -318,7 +321,7 @@ pub fn preview_skill_update<P: AsRef<Path>>(
     if let Some(id) = skill_name_filter {
         validate_skill_name(id)?;
         if !get_catalog_skill_dir(id).join("SKILL.md").is_file() {
-            anyhow::bail!("Skill {id} not found in catalog");
+            anyhow::bail!(ErrorCode::NotFound.says(format!("Skill {id} not found in catalog")));
         }
     }
     let mut plans = Vec::new();
@@ -455,7 +458,7 @@ pub fn skill_link<P: AsRef<Path>>(
     let src = source_path
         .as_ref()
         .canonicalize()
-        .context("Source directory does not exist")?;
+        .context(ErrorCode::NotFound.says("Source directory does not exist"))?;
     if !src.is_dir() {
         anyhow::bail!("Source path is not a directory: {}", src.display());
     }
@@ -551,7 +554,8 @@ pub fn skill_rename<P: AsRef<Path>>(
     let old_cat = get_catalog_skill_dir(old_name);
     let new_cat = get_catalog_skill_dir(new_name);
     let _lock = FileLock::acquire(&get_catalog_skills_dir().join(".rename.lock"))?;
-    fs::symlink_metadata(&old_cat).context("Skill does not exist in catalog")?;
+    fs::symlink_metadata(&old_cat)
+        .context(ErrorCode::NotFound.says("Skill does not exist in catalog"))?;
     if fs::symlink_metadata(&new_cat).is_ok() {
         anyhow::bail!("Skill {new_name} already exists in catalog");
     }

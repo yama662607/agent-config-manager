@@ -2,6 +2,7 @@ use crate::adapters::recipe_from_native;
 use crate::catalog::metadata::update_skill_metadata;
 use crate::core::payload::payload_files;
 use crate::core::placement::{copy_dir_recursive, create_dir_link, replace_directory};
+use crate::error::ErrorCode;
 use crate::paths::{
     expand_home, format_home_path, get_catalog_dir, get_catalog_plugin_dir,
     get_catalog_plugins_dir, get_catalog_skill_dir, is_home_scope,
@@ -105,7 +106,7 @@ pub(crate) fn update_metadata<T>(
 pub fn parse_plugin_dir<P: AsRef<Path>>(dir: P) -> anyhow::Result<ParsedPluginInfo> {
     let dir = dir.as_ref();
     if !dir.is_dir() {
-        bail!("Plugin directory not found: {}", dir.display());
+        bail!(ErrorCode::NotFound.says(format!("Plugin directory not found: {}", dir.display())));
     }
     let manifest = if let Some(file) = MANIFESTS
         .iter()
@@ -1143,7 +1144,7 @@ pub fn plugin_remove_from_catalog(id: &str) -> anyhow::Result<()> {
     ensure_not_installed(id, &metadata, "removing it from the catalog")?;
     let directory = get_catalog_plugin_dir(id);
     if fs::symlink_metadata(&directory).is_err() {
-        bail!("Catalog plugin {id} not found");
+        bail!(ErrorCode::NotFound.says(format!("Catalog plugin {id} not found")));
     }
     if let Some(skills) = metadata.get("skills").and_then(Value::as_array) {
         for skill in skills.iter().filter_map(Value::as_str) {

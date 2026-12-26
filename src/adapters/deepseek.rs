@@ -1,3 +1,4 @@
+use crate::error::ErrorCode;
 use crate::storage::atomic_write;
 use anyhow::{bail, Context};
 use serde_json::{json, Map, Value};
@@ -334,7 +335,7 @@ pub fn set_server_enabled(path: &Path, name: &str, enabled: bool) -> anyhow::Res
     let mut server = raw
         .get(&key)
         .cloned()
-        .with_context(|| format!("MCP server not found: {name}"))?;
+        .with_context(|| ErrorCode::NotFound.says(format!("MCP server not found: {name}")))?;
     server["enabled"] = json!(enabled);
     put_server(path, &key, &server)
 }

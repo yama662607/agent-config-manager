@@ -59,7 +59,7 @@ pub fn run(ctx: &ContextOptions, args: McpArgs) -> anyhow::Result<()> {
     use std::io::IsTerminal;
     if args.command.is_none()
         && !args.dry_run
-        && !ctx.catalog
+        && !ctx.scope.catalog()
         && !ctx.json
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
@@ -75,7 +75,7 @@ pub fn run(ctx: &ContextOptions, args: McpArgs) -> anyhow::Result<()> {
     match command {
         McpSubcommands::List(filter) => {
             let metadata = metadata_block(&get_mcps_metadata_path(), "mcps")?;
-            if ctx.catalog {
+            if ctx.scope.catalog() {
                 let items = list_mcps()?
                     .iter()
                     .map(serde_json::to_value)
@@ -93,7 +93,7 @@ pub fn run(ctx: &ContextOptions, args: McpArgs) -> anyhow::Result<()> {
             }
         }
         McpSubcommands::Show { id } => {
-            if ctx.catalog {
+            if ctx.scope.catalog() {
                 ctx.output(
                     get_mcp(&id)?.context(ErrorCode::NotFound.says("MCP not found in catalog"))?,
                 )
@@ -111,13 +111,13 @@ pub fn run(ctx: &ContextOptions, args: McpArgs) -> anyhow::Result<()> {
         }
         McpSubcommands::Add(args) => {
             let value = recipe(&args.id, &args.recipe, get_mcp(&args.id)?.map(|e| e.recipe))?;
-            if !ctx.catalog {
+            if !ctx.scope.catalog() {
                 let root = ctx.root()?;
                 ctx.for_targets("mcp.add", &args.id, |target| {
                     mcp_add(&root, &args.id, &[target], Some(&value))
                 })?;
             }
-            if ctx.catalog || !args.no_register {
+            if ctx.scope.catalog() || !args.no_register {
                 catalog_recipe(
                     &args.id,
                     &value,
@@ -128,7 +128,7 @@ pub fn run(ctx: &ContextOptions, args: McpArgs) -> anyhow::Result<()> {
             ctx.done(format!("Added MCP {}", args.id))
         }
         McpSubcommands::Edit { id, recipe: args } => {
-            if ctx.catalog {
+            if ctx.scope.catalog() {
                 let old =
                     get_mcp(&id)?.context(ErrorCode::NotFound.says("MCP not found in catalog"))?;
                 catalog_recipe(&id, &recipe(&id, &args, Some(old.recipe))?, None, None)?;
@@ -165,7 +165,7 @@ pub fn run(ctx: &ContextOptions, args: McpArgs) -> anyhow::Result<()> {
             ctx.done(format!("Edited MCP {id}"))
         }
         McpSubcommands::Remove { id } => {
-            if ctx.catalog {
+            if ctx.scope.catalog() {
                 if !remove_mcp(&id)? {
                     bail!(ErrorCode::NotFound.says(format!("MCP {id} not found in catalog")));
                 }
@@ -228,9 +228,7 @@ pub fn run(ctx: &ContextOptions, args: McpArgs) -> anyhow::Result<()> {
     }
 }
 fn provider_scope(ctx: &ContextOptions) -> anyhow::Result<()> {
-    if ctx.catalog {
-        bail!("This operation requires a provider scope (--home or --project)");
-    }
+    ctx.require_provider("This operation requires a provider scope (--home or --project)")?;
     Ok(())
 }
 
@@ -262,7 +260,7 @@ fn preview(ctx: &ContextOptions, command: &McpSubcommands) -> anyhow::Result<()>
             .collect();
         changes.push(json!({"target":target,"path":path,"resource":id,"action":action,"changed":changed,"changedFields":fields,"before":redact_value(&before),"after":redact_value(&after)}));
     };
-    if ctx.catalog {
+    if ctx.scope.catalog() {
         let (id, before, after) = match command {
             McpSubcommands::Add(args) => {
                 let old = get_mcp(&args.id)?.map(|entry| entry.recipe);

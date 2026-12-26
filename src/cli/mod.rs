@@ -14,10 +14,54 @@ use std::cell::RefCell;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum ProviderScope {
+    Default,
+    Home,
+    Project,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Scope {
+    Provider(ProviderScope),
+    Catalog(ProviderScope),
+}
+
+impl Scope {
+    fn resolve(cli: &Cli) -> Self {
+        // Global flags on different subcommand levels can coexist. Catalog
+        // operations still need their original root for links and native state.
+        let root = if cli.home {
+            ProviderScope::Home
+        } else if cli.project {
+            ProviderScope::Project
+        } else {
+            ProviderScope::Default
+        };
+        if cli.catalog || matches!(cli.command, Some(Commands::Catalog(_))) {
+            Self::Catalog(root)
+        } else {
+            Self::Provider(root)
+        }
+    }
+
+    fn provider(self) -> ProviderScope {
+        match self {
+            Self::Provider(root) | Self::Catalog(root) => root,
+        }
+    }
+
+    fn home(self) -> bool {
+        self.provider() == ProviderScope::Home
+    }
+
+    fn catalog(self) -> bool {
+        matches!(self, Self::Catalog(_))
+    }
+}
+
 pub struct ContextOptions {
-    pub home: bool,
-    pub catalog: bool,
-    pub project: bool,
+    scope: Scope,
     pub json: bool,
     pub targets: Vec<TargetName>,
     targets_explicit: bool,
@@ -25,15 +69,22 @@ pub struct ContextOptions {
     outcomes: RefCell<Vec<Envelope>>,
 }
 impl ContextOptions {
+    fn require_provider(&self, message: &'static str) -> anyhow::Result<()> {
+        if self.scope.catalog() {
+            bail!(message);
+        }
+        Ok(())
+    }
+
     pub fn root(&self) -> anyhow::Result<PathBuf> {
-        if self.home {
+        if self.scope.home() {
             Ok(home_dir())
         } else {
             discover_project(&std::env::current_dir()?)
         }
     }
     pub fn plugin_root(&self) -> anyhow::Result<PathBuf> {
-        if self.project {
+        if self.scope.provider() == ProviderScope::Project {
             self.root()
         } else {
             Ok(home_dir())
@@ -78,9 +129,9 @@ impl ContextOptions {
         if self.json || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             bail!("Interactive setup requires a terminal. Use list, add, import, or install for automation.");
         }
-        if self.catalog {
-            bail!("The TUI manages provider scopes; use --catalog list/add/import for catalog operations");
-        }
+        self.require_provider(
+            "The TUI manages provider scopes; use --catalog list/add/import for catalog operations",
+        )?;
         let config = read_acm_config()?;
         let targets = if !self.targets_explicit
             && crate::targets::configured_default_targets(&config)?.is_empty()
@@ -179,19 +230,18 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
         .into_iter()
         .map(|instance| instance.target())
         .collect();
-    if !cli.home
-        && !cli.catalog
-        && matches!(
-            cli.command,
-            Some(Commands::Mcp(_)) | Some(Commands::Skill(_))
-        )
-    {
+    let scope = Scope::resolve(&cli);
+    if matches!(
+        scope,
+        Scope::Provider(ProviderScope::Default | ProviderScope::Project)
+    ) && matches!(
+        cli.command,
+        Some(Commands::Mcp(_)) | Some(Commands::Skill(_))
+    ) {
         targets = crate::targets::one_per_provider(&targets);
     }
-    let mut ctx = ContextOptions {
-        home: cli.home,
-        catalog: cli.catalog,
-        project: cli.project,
+    let ctx = ContextOptions {
+        scope,
         json: cli.json,
         targets,
         targets_explicit: cli.targets.is_some(),
@@ -199,11 +249,13 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
         outcomes: RefCell::new(Vec::new()),
     };
     if cli.verbose {
-        let scope = if ctx.catalog || matches!(cli.command, Some(Commands::Catalog(_))) {
+        let scope = if ctx.scope.catalog() {
             "catalog"
-        } else if ctx.home {
+        } else if ctx.scope.home() {
             "home"
-        } else if matches!(cli.command, Some(Commands::Plugin(_))) && !ctx.project {
+        } else if matches!(cli.command, Some(Commands::Plugin(_)))
+            && ctx.scope.provider() != ProviderScope::Project
+        {
             "home (native plugins)"
         } else {
             "project"
@@ -226,20 +278,17 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Some(Commands::Mcp(args)) => mcp::run(&ctx, args),
         Some(Commands::Skill(args)) => skill::run(&ctx, args),
         Some(Commands::Plugin(args)) => plugin::run(&ctx, args),
-        Some(Commands::Catalog(args)) => {
-            ctx.catalog = true;
-            match args.command {
-                Some(CatalogCommands::Mcp(args)) => mcp::run(&ctx, args),
-                Some(CatalogCommands::Skill(args)) => skill::run(&ctx, args),
-                Some(CatalogCommands::Publish(args)) => ctx.output(crate::core::publish::publish(
-                    args.allowlist.as_deref(),
-                    args.to.as_deref(),
-                    args.commit,
-                    args.dry_run,
-                )?),
-                None => status(&ctx, false),
-            }
-        }
+        Some(Commands::Catalog(args)) => match args.command {
+            Some(CatalogCommands::Mcp(args)) => mcp::run(&ctx, args),
+            Some(CatalogCommands::Skill(args)) => skill::run(&ctx, args),
+            Some(CatalogCommands::Publish(args)) => ctx.output(crate::core::publish::publish(
+                args.allowlist.as_deref(),
+                args.to.as_deref(),
+                args.commit,
+                args.dry_run,
+            )?),
+            None => status(&ctx, false),
+        },
         Some(Commands::Scan(args)) => ctx.output(crate::core::discovery::scan_import(
             &ctx.root()?,
             &ctx.targets,
@@ -260,7 +309,7 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
 }
 
 fn status(ctx: &ContextOptions, verify: bool) -> anyhow::Result<()> {
-    if ctx.catalog {
+    if ctx.scope.catalog() {
         if verify {
             bail!("Native verification requires a provider scope");
         }
@@ -279,13 +328,20 @@ fn status(ctx: &ContextOptions, verify: bool) -> anyhow::Result<()> {
     ctx.output(value)
 }
 fn diagnostics(ctx: &ContextOptions, fix: bool, strict: bool) -> anyhow::Result<()> {
-    let root = if ctx.catalog {
+    let root = if ctx.scope.catalog() {
         get_catalog_dir()
     } else {
         ctx.root()?
     };
-    let report =
-        crate::core::doctor::run_doctor(root, fix, if ctx.catalog { &[] } else { &ctx.targets })?;
+    let report = crate::core::doctor::run_doctor(
+        root,
+        fix,
+        if ctx.scope.catalog() {
+            &[]
+        } else {
+            &ctx.targets
+        },
+    )?;
     ctx.output(&report)?;
     if report.has_errors || (strict && report.has_warnings) {
         bail!(
@@ -309,4 +365,39 @@ pub fn metadata_block(path: &std::path::Path, key: &str) -> anyhow::Result<Value
 pub fn expect_catalog_skill(id: &str) -> anyhow::Result<crate::types::SkillCatalogEntry> {
     crate::catalog::store::get_skill(id)?
         .with_context(|| ErrorCode::NotFound.says(format!("Skill {id} not found in catalog")))
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn scope_keeps_implicit_project_separate_from_explicit_project() {
+        for (args, expected) in [
+            (
+                vec!["acm", "plugin", "list"],
+                Scope::Provider(ProviderScope::Default),
+            ),
+            (
+                vec!["acm", "--project", "plugin", "list"],
+                Scope::Provider(ProviderScope::Project),
+            ),
+            (
+                vec!["acm", "skill", "list", "--home"],
+                Scope::Provider(ProviderScope::Home),
+            ),
+            (
+                vec!["acm", "--catalog", "skill", "list"],
+                Scope::Catalog(ProviderScope::Default),
+            ),
+            (
+                vec!["acm", "--home", "catalog", "skill", "list"],
+                Scope::Catalog(ProviderScope::Home),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(Scope::resolve(&cli), expected);
+        }
+    }
 }

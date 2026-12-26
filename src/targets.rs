@@ -45,20 +45,7 @@ pub fn one_per_provider(targets: &[TargetName]) -> Vec<TargetName> {
 
 /// Target IDs in `default_targets`; empty when the setting is absent.
 pub fn configured_default_targets(config: &toml::Table) -> anyhow::Result<Vec<String>> {
-    let Some(value) = config.get("default_targets") else {
-        return Ok(Vec::new());
-    };
-    value
-        .as_array()
-        .context("default_targets must be an array")?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_owned)
-                .context("default_targets must contain strings")
-        })
-        .collect()
+    crate::paths::AcmConfig(config).default_targets()
 }
 
 #[derive(Debug, Deserialize)]
@@ -161,6 +148,165 @@ pub fn validate_distinct(targets: &[&TargetInstance]) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn builtin_target(
+    provider: TargetName,
+    home: &Path,
+    override_home: Option<&Path>,
+) -> TargetInstance {
+    let spec = provider.spec();
+    let default_home = home
+        .join(spec.home_skills_dir)
+        .parent()
+        .expect("provider skills path has a parent")
+        .to_path_buf();
+    let target_home = override_home.unwrap_or(&default_home).to_path_buf();
+    let relocated = spec.relocatable_home.zip(override_home);
+    let (mcp_config, skills_dir, plugins_dir) = if let Some((layout, dir)) = relocated {
+        (
+            layout.mcp_config_in(dir),
+            layout.skills_dir_in(dir),
+            spec.home_plugins_dir.map(|_| layout.plugins_dir_in(dir)),
+        )
+    } else {
+        (
+            home.join(spec.home_mcp_config),
+            home.join(spec.home_skills_dir),
+            spec.home_plugins_dir.map(|p| home.join(p)),
+        )
+    };
+    TargetInstance {
+        id: provider.as_str().into(),
+        provider,
+        display_name: provider.display_name().into(),
+        short_code: provider.short_code().into(),
+        tui_key: Some(provider.tui_key()),
+        home_dir: target_home,
+        mcp_config,
+        skills_dir,
+        plugins_dir,
+        builtin: true,
+    }
+}
+
+struct ProfileNames {
+    ids: HashSet<String>,
+    codes: HashSet<String>,
+    keys: HashSet<char>,
+}
+
+impl ProfileNames {
+    fn new(targets: &[TargetInstance]) -> Self {
+        let mut ids: HashSet<String> = TargetName::all()
+            .iter()
+            .flat_map(|p| p.spec().aliases.iter().map(|s| (*s).to_owned()))
+            .collect();
+        ids.insert("all".into());
+        let codes: HashSet<String> = targets
+            .iter()
+            .map(|t| t.short_code.to_lowercase())
+            .collect();
+        let keys: HashSet<char> = targets.iter().filter_map(|t| t.tui_key).collect();
+
+        Self { ids, codes, keys }
+    }
+    fn validate(
+        &mut self,
+        profile: &Profile,
+    ) -> anyhow::Result<(TargetName, crate::providers::RelocatableHome)> {
+        let provider = TargetName::all()
+            .iter()
+            .copied()
+            .find(|target| target.as_str() == profile.provider)
+            .with_context(|| format!("unknown profile provider: {}", profile.provider))?;
+        if profile.id.is_empty()
+            || !profile
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || !self.ids.insert(profile.id.clone())
+        {
+            bail!("invalid or duplicate profile id: {}", profile.id);
+        }
+        let Some(layout) = provider.spec().relocatable_home else {
+            bail!("profiles are not supported for provider {}", provider);
+        };
+        if profile.display_name.trim().is_empty()
+            || profile.short_code.trim().is_empty()
+            || !self.codes.insert(profile.short_code.to_lowercase())
+        {
+            bail!(
+                "profile {} has an empty name or duplicate/empty short code",
+                profile.id
+            );
+        }
+        if let Some(key) = profile.tui_key {
+            if !key.is_ascii_alphabetic()
+                || !self.keys.insert(key)
+                || "qHSeufdjkJKn p".contains(key)
+            {
+                bail!(
+                    "profile {} has a reserved or duplicate TUI key: {key}",
+                    profile.id
+                );
+            }
+        }
+
+        Ok((provider, layout))
+    }
+}
+
+fn resolve_profile(
+    profile: Profile,
+    home: &Path,
+    names: &mut ProfileNames,
+) -> anyhow::Result<TargetInstance> {
+    let (provider, layout) = names.validate(&profile)?;
+    let dir = resolve_path(&profile.home_dir, home)
+        .with_context(|| format!("profile {} home_dir", profile.id))?;
+    let mcp_config = profile
+        .mcp_config
+        .as_deref()
+        .map(|p| resolve_path(p, home))
+        .transpose()?
+        .unwrap_or_else(|| layout.mcp_config_in(&dir));
+    let skills_dir = profile
+        .skills_dir
+        .as_deref()
+        .map(|p| resolve_path(p, home))
+        .transpose()?
+        .unwrap_or_else(|| layout.skills_dir_in(&dir));
+    if provider != TargetName::Claude && profile.plugins_dir.is_some() {
+        bail!(
+            "profile {}: plugins_dir is only supported for Claude",
+            profile.id
+        );
+    }
+    let plugins_dir = if provider == TargetName::Claude {
+        Some(
+            profile
+                .plugins_dir
+                .as_deref()
+                .map(|p| resolve_path(p, home))
+                .transpose()?
+                .unwrap_or_else(|| layout.plugins_dir_in(&dir)),
+        )
+    } else {
+        None
+    };
+    Ok(TargetInstance {
+        id: profile.id,
+        provider,
+        display_name: profile.display_name,
+        short_code: profile.short_code,
+        tui_key: profile.tui_key,
+        home_dir: dir,
+        mcp_config,
+        skills_dir,
+        plugins_dir,
+        builtin: false,
+    })
+}
+
 impl TargetRegistry {
     /// Build a registry without creating or modifying any files.
     pub fn from_config(
@@ -169,7 +315,7 @@ impl TargetRegistry {
         claude_home: Option<&Path>,
         codex_home: Option<&Path>,
     ) -> anyhow::Result<Self> {
-        let profiles: Vec<Profile> = match config.get("profiles") {
+        let profiles: Vec<Profile> = match crate::paths::AcmConfig(config).profiles() {
             Some(value) => value
                 .clone()
                 .try_into()
@@ -182,137 +328,20 @@ impl TargetRegistry {
         };
         let claude_home_override = enabled_override(claude_home);
         let codex_home_override = enabled_override(codex_home);
-        let mut targets = Vec::new();
-        for &provider in TargetName::all() {
-            let spec = provider.spec();
-            let override_home = match provider {
-                TargetName::Claude => claude_home_override.as_deref(),
-                TargetName::Codex => codex_home_override.as_deref(),
-                _ => None,
-            };
-            let default_home = home
-                .join(spec.home_skills_dir)
-                .parent()
-                .expect("provider skills path has a parent")
-                .to_path_buf();
-            let target_home = override_home.unwrap_or(&default_home).to_path_buf();
-            let relocated = spec.relocatable_home.zip(override_home);
-            let (mcp_config, skills_dir, plugins_dir) = if let Some((layout, dir)) = relocated {
-                (
-                    layout.mcp_config_in(dir),
-                    layout.skills_dir_in(dir),
-                    spec.home_plugins_dir.map(|_| layout.plugins_dir_in(dir)),
-                )
-            } else {
-                (
-                    home.join(spec.home_mcp_config),
-                    home.join(spec.home_skills_dir),
-                    spec.home_plugins_dir.map(|p| home.join(p)),
-                )
-            };
-            targets.push(TargetInstance {
-                id: provider.as_str().into(),
-                provider,
-                display_name: provider.display_name().into(),
-                short_code: provider.short_code().into(),
-                tui_key: Some(provider.tui_key()),
-                home_dir: target_home,
-                mcp_config,
-                skills_dir,
-                plugins_dir,
-                builtin: true,
-            });
-        }
-        let mut ids: HashSet<String> = TargetName::all()
+        let mut targets: Vec<_> = TargetName::all()
             .iter()
-            .flat_map(|p| p.spec().aliases.iter().map(|s| (*s).to_owned()))
+            .map(|&provider| {
+                let override_home = match provider {
+                    TargetName::Claude => claude_home_override.as_deref(),
+                    TargetName::Codex => codex_home_override.as_deref(),
+                    _ => None,
+                };
+                builtin_target(provider, home, override_home)
+            })
             .collect();
-        ids.insert("all".into());
-        let mut codes: HashSet<String> = targets
-            .iter()
-            .map(|t| t.short_code.to_lowercase())
-            .collect();
-        let mut keys: HashSet<char> = targets.iter().filter_map(|t| t.tui_key).collect();
+        let mut names = ProfileNames::new(&targets);
         for profile in profiles {
-            let provider = TargetName::all()
-                .iter()
-                .copied()
-                .find(|target| target.as_str() == profile.provider)
-                .with_context(|| format!("unknown profile provider: {}", profile.provider))?;
-            if profile.id.is_empty()
-                || !profile
-                    .id
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                || !ids.insert(profile.id.clone())
-            {
-                bail!("invalid or duplicate profile id: {}", profile.id);
-            }
-            let Some(layout) = provider.spec().relocatable_home else {
-                bail!("profiles are not supported for provider {}", provider);
-            };
-            if profile.display_name.trim().is_empty()
-                || profile.short_code.trim().is_empty()
-                || !codes.insert(profile.short_code.to_lowercase())
-            {
-                bail!(
-                    "profile {} has an empty name or duplicate/empty short code",
-                    profile.id
-                );
-            }
-            if let Some(key) = profile.tui_key {
-                if !key.is_ascii_alphabetic() || !keys.insert(key) || "qHSeufdjkJKn p".contains(key)
-                {
-                    bail!(
-                        "profile {} has a reserved or duplicate TUI key: {key}",
-                        profile.id
-                    );
-                }
-            }
-            let dir = resolve_path(&profile.home_dir, home)
-                .with_context(|| format!("profile {} home_dir", profile.id))?;
-            let mcp_config = profile
-                .mcp_config
-                .as_deref()
-                .map(|p| resolve_path(p, home))
-                .transpose()?
-                .unwrap_or_else(|| layout.mcp_config_in(&dir));
-            let skills_dir = profile
-                .skills_dir
-                .as_deref()
-                .map(|p| resolve_path(p, home))
-                .transpose()?
-                .unwrap_or_else(|| layout.skills_dir_in(&dir));
-            if provider != TargetName::Claude && profile.plugins_dir.is_some() {
-                bail!(
-                    "profile {}: plugins_dir is only supported for Claude",
-                    profile.id
-                );
-            }
-            let plugins_dir = if provider == TargetName::Claude {
-                Some(
-                    profile
-                        .plugins_dir
-                        .as_deref()
-                        .map(|p| resolve_path(p, home))
-                        .transpose()?
-                        .unwrap_or_else(|| layout.plugins_dir_in(&dir)),
-                )
-            } else {
-                None
-            };
-            targets.push(TargetInstance {
-                id: profile.id,
-                provider,
-                display_name: profile.display_name,
-                short_code: profile.short_code,
-                tui_key: profile.tui_key,
-                home_dir: dir,
-                mcp_config,
-                skills_dir,
-                plugins_dir,
-                builtin: false,
-            });
+            targets.push(resolve_profile(profile, home, &mut names)?);
         }
         Ok(Self {
             targets,

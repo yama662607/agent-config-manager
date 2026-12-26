@@ -173,16 +173,12 @@ pub fn discover_plugins(
 
 pub fn desktop_roots() -> Vec<(PathBuf, TargetName)> {
     if let Ok(config) = crate::paths::read_acm_config() {
-        if let Some(roots) = config
-            .get("discovery_roots")
-            .and_then(toml::Value::as_array)
-        {
+        let config = crate::paths::AcmConfig(&config);
+        if let Some(roots) = config.discovery_roots() {
             return roots
-                .iter()
-                .filter_map(toml::Value::as_str)
                 .map(|p| (crate::paths::expand_home(p), TargetName::Claude))
                 .collect();
-        }
+        };
     }
     let mut roots = Vec::new();
     for applications in [

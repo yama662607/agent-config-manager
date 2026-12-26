@@ -39,8 +39,6 @@ impl DiagnosticReport {
         status: CheckStatus,
         detail: Option<String>,
     ) {
-        self.has_errors |= status == CheckStatus::Error;
-        self.has_warnings |= status == CheckStatus::Warning;
         self.checks.push(DiagnosticCheck {
             category: category.into(),
             title: title.into(),
@@ -107,7 +105,6 @@ fn links(
         if !path.exists() {
             if fix {
                 fs::remove_file(&path)?;
-                report.fixed_count += 1;
                 report.add(
                     "Links",
                     format!("Removed broken link: {}", path.display()),
@@ -143,6 +140,26 @@ pub fn run_doctor<P: AsRef<Path>>(
 ) -> anyhow::Result<DiagnosticReport> {
     let root = project_root.as_ref();
     let mut report = DiagnosticReport::default();
+    let catalog_skills = check_catalog(&mut report, fix)?;
+    for &target in targets {
+        check_config(&mut report, root, target);
+        check_placements(&mut report, root, target, fix, &catalog_skills)?;
+    }
+    check_drift(&mut report, root, targets);
+    report.has_errors = report.checks.iter().any(|c| c.status == CheckStatus::Error);
+    report.has_warnings = report
+        .checks
+        .iter()
+        .any(|c| c.status == CheckStatus::Warning);
+    report.fixed_count = report
+        .checks
+        .iter()
+        .filter(|c| c.fix_applied.is_some())
+        .count();
+    Ok(report)
+}
+
+fn check_catalog(report: &mut DiagnosticReport, fix: bool) -> anyhow::Result<Vec<String>> {
     let mut catalog_skills: Vec<String> = Vec::new();
     match load_catalog() {
         Ok(cat) => {
@@ -181,126 +198,146 @@ pub fn run_doctor<P: AsRef<Path>>(
         }
     }
     for path in [get_catalog_skills_dir(), get_catalog_plugins_dir()] {
-        links(&mut report, &path, fix, true)?;
+        links(report, &path, fix, true)?;
     }
-    for &target in targets {
-        let path = get_agent_mcp_config_path(root, target);
-        match get_mcp_servers(target, &path) {
-            Err(e) => report.add(
+    Ok(catalog_skills)
+}
+
+fn check_config(report: &mut DiagnosticReport, root: &Path, target: TargetName) {
+    let path = get_agent_mcp_config_path(root, target);
+    match get_mcp_servers(target, &path) {
+        Err(e) => report.add(
+            "Configuration",
+            format!("Invalid {target} configuration"),
+            CheckStatus::Error,
+            Some(e.to_string()),
+        ),
+        Ok(servers) => {
+            report.add(
                 "Configuration",
-                format!("Invalid {target} configuration"),
-                CheckStatus::Error,
-                Some(e.to_string()),
-            ),
-            Ok(servers) => {
+                format!("{target}: {} MCP definitions", servers.len()),
+                CheckStatus::Pass,
+                Some(path.display().to_string()),
+            );
+            if !target.spec().supports_project_mcp && !is_home_scope(root) && path.exists() {
                 report.add(
-                    "Configuration",
-                    format!("{target}: {} MCP definitions", servers.len()),
-                    CheckStatus::Pass,
-                    Some(path.display().to_string()),
-                );
-                if !target.spec().supports_project_mcp && !is_home_scope(root) && path.exists() {
-                    report.add(
-                        "Scope",
-                        format!(
-                            "{} project MCP configuration is not read by the provider",
-                            target.display_name()
-                        ),
-                        CheckStatus::Warning,
-                        Some(format!(
-                            "Use --home for {} MCP servers",
-                            target.display_name()
-                        )),
-                    );
-                }
-                for (name, server) in servers {
-                    let Some(recipe) = server.recipe else {
-                        continue;
-                    };
-                    if let Err(e) = validate_recipe(&recipe) {
-                        report.add(
-                            "MCP",
-                            format!("{target}/{name}"),
-                            CheckStatus::Error,
-                            Some(e.to_string()),
-                        );
-                        continue;
-                    }
-                    if !server.enabled {
-                        continue;
-                    }
-                    let cwd = recipe
-                        .cwd
-                        .as_ref()
-                        .map(|s| root.join(expand_home(s)))
-                        .unwrap_or_else(|| root.to_path_buf());
-                    if !cwd.is_dir() {
-                        report.add(
-                            "MCP",
-                            format!("{target}/{name}: missing working directory"),
-                            CheckStatus::Error,
-                            Some(cwd.display().to_string()),
-                        );
-                    }
-                    if let Some(command) = &recipe.command {
-                        if !command_exists(command, &cwd) {
-                            report.add(
-                                "Command",
-                                format!("{target}/{name}: {command} is unavailable"),
-                                CheckStatus::Warning,
-                                None,
-                            );
-                        }
-                    }
-                    if recipe
-                        .cwd
-                        .as_ref()
-                        .is_some_and(|p| Path::new(p).is_absolute())
-                        || recipe
-                            .command
-                            .as_ref()
-                            .is_some_and(|p| Path::new(p).is_absolute())
-                    {
-                        report.add(
-                            "Portability",
-                            format!("{target}/{name}: absolute path"),
-                            CheckStatus::Warning,
-                            Some("This recipe depends on the current machine".into()),
-                        );
-                    }
-                }
-            }
-        }
-        links(&mut report, &get_agent_skills_dir(root, target), fix, false)?;
-        for skill in &catalog_skills {
-            let source = get_catalog_skill_dir(skill);
-            if let Err(error) = inspect_skill_placement(root, target, skill, &source) {
-                report.add(
-                    "Skills",
-                    format!("{target}/{skill}: cannot compare the copy with the catalog"),
-                    CheckStatus::Error,
-                    Some(format!("{error:#}")),
+                    "Scope",
+                    format!(
+                        "{} project MCP configuration is not read by the provider",
+                        target.display_name()
+                    ),
+                    CheckStatus::Warning,
+                    Some(format!(
+                        "Use --home for {} MCP servers",
+                        target.display_name()
+                    )),
                 );
             }
-        }
-        if let Some(dir) = get_agent_plugins_dir(root, target) {
-            links(&mut report, &dir, fix, false)?;
-        }
-        // Opt-in profiles also have independent home directories when doctor is
-        // invoked in project scope; inspect those without changing built-in behavior.
-        if !is_home_scope(root) && matches!(target, TargetName::Profile(_)) {
-            let home = home_dir();
-            links(
-                &mut report,
-                &get_agent_skills_dir(&home, target),
-                fix,
-                false,
-            )?;
-            if let Some(dir) = get_agent_plugins_dir(&home, target) {
-                links(&mut report, &dir, fix, false)?;
+            for (name, server) in servers {
+                check_server(report, root, target, &name, server);
             }
         }
     }
+}
+
+fn check_server(
+    report: &mut DiagnosticReport,
+    root: &Path,
+    target: TargetName,
+    name: &str,
+    server: crate::adapters::ServerInfo,
+) {
+    let Some(recipe) = server.recipe else {
+        return;
+    };
+    if let Err(e) = validate_recipe(&recipe) {
+        report.add(
+            "MCP",
+            format!("{target}/{name}"),
+            CheckStatus::Error,
+            Some(e.to_string()),
+        );
+        return;
+    }
+    if !server.enabled {
+        return;
+    }
+    let cwd = recipe
+        .cwd
+        .as_ref()
+        .map(|s| root.join(expand_home(s)))
+        .unwrap_or_else(|| root.to_path_buf());
+    if !cwd.is_dir() {
+        report.add(
+            "MCP",
+            format!("{target}/{name}: missing working directory"),
+            CheckStatus::Error,
+            Some(cwd.display().to_string()),
+        );
+    }
+    if let Some(command) = &recipe.command {
+        if !command_exists(command, &cwd) {
+            report.add(
+                "Command",
+                format!("{target}/{name}: {command} is unavailable"),
+                CheckStatus::Warning,
+                None,
+            );
+        }
+    }
+    if recipe
+        .cwd
+        .as_ref()
+        .is_some_and(|p| Path::new(p).is_absolute())
+        || recipe
+            .command
+            .as_ref()
+            .is_some_and(|p| Path::new(p).is_absolute())
+    {
+        report.add(
+            "Portability",
+            format!("{target}/{name}: absolute path"),
+            CheckStatus::Warning,
+            Some("This recipe depends on the current machine".into()),
+        );
+    }
+}
+
+fn check_placements(
+    report: &mut DiagnosticReport,
+    root: &Path,
+    target: TargetName,
+    fix: bool,
+    catalog_skills: &[String],
+) -> anyhow::Result<()> {
+    links(report, &get_agent_skills_dir(root, target), fix, false)?;
+    for skill in catalog_skills {
+        let source = get_catalog_skill_dir(skill);
+        if let Err(error) = inspect_skill_placement(root, target, skill, &source) {
+            report.add(
+                "Skills",
+                format!("{target}/{skill}: cannot compare the copy with the catalog"),
+                CheckStatus::Error,
+                Some(format!("{error:#}")),
+            );
+        }
+    }
+    if let Some(dir) = get_agent_plugins_dir(root, target) {
+        links(report, &dir, fix, false)?;
+    }
+    // Opt-in profiles also have independent home directories when doctor is
+    // invoked in project scope; inspect those without changing built-in behavior.
+    if !is_home_scope(root) && matches!(target, TargetName::Profile(_)) {
+        let home = home_dir();
+        links(report, &get_agent_skills_dir(&home, target), fix, false)?;
+        if let Some(dir) = get_agent_plugins_dir(&home, target) {
+            links(report, &dir, fix, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_drift(report: &mut DiagnosticReport, root: &Path, targets: &[TargetName]) {
     match crate::core::mcp::get_mcp_workspace_status(root, targets) {
         Ok(status) => {
             for server in status.servers {
@@ -346,5 +383,4 @@ pub fn run_doctor<P: AsRef<Path>>(
             Some(format!("{error:#}")),
         ),
     }
-    Ok(report)
 }

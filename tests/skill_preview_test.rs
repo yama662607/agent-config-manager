@@ -196,6 +196,28 @@ fn direct_grok_import_previews_registration_inside_the_copy() {
     assert_eq!(targets[0]["registration"]["action"], "register");
     assert_eq!(targets[0]["registration"]["scope"], "directory-wide");
     assert!(!f.home.join(".grok/config.toml").exists());
+    let config = f.file(
+        "home/.grok/config.toml",
+        "[skills]\ndisabled = ['probe','other']\n",
+    );
+    f.ok(&[
+        "skill",
+        "import",
+        source.to_str().unwrap(),
+        "--home",
+        "-t",
+        "grok",
+        "--no-catalog",
+    ]);
+    let dir = f.home.join(".grok/skills");
+    assert_eq!(
+        fs::read(dir.join("probe/SKILL.md")).unwrap(),
+        fs::read(source.join("SKILL.md")).unwrap()
+    );
+    let settings = toml_file(&config);
+    assert_eq!(settings["skills"]["paths"][0], dir.to_str().unwrap());
+    assert_eq!(settings["skills"]["disabled"], serde_json::json!(["other"]));
+    assert!(fs::read_dir(&f.catalog).unwrap().next().is_none());
 }
 
 #[test]

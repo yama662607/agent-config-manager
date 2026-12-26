@@ -1,9 +1,9 @@
 use super::deployment::Changes;
 use crate::core::placement::SkillPlacementMode;
-use crate::paths::{get_agent_mcp_config_path, get_catalog_skills_dir};
+use crate::paths::get_catalog_skills_dir;
 use crate::types::TargetName;
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -46,13 +46,7 @@ pub(crate) struct Registration {
 }
 
 impl Registration {
-    pub fn preview(
-        root: &Path,
-        target: TargetName,
-        id: &str,
-        directory: Option<PathBuf>,
-    ) -> anyhow::Result<Self> {
-        let path = get_agent_mcp_config_path(root, target);
+    pub fn preview(path: PathBuf, id: &str, directory: Option<PathBuf>) -> anyhow::Result<Self> {
         let dir = directory.clone().unwrap_or_else(get_catalog_skills_dir);
         let registered =
             crate::adapters::grok::is_skill_path_registered(&path, &dir.display().to_string())?;

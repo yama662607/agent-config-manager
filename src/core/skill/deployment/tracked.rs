@@ -1,7 +1,8 @@
 //! A review pins both trees. Recheck under the placement lock before committing.
 use super::*;
 use crate::core::placement::default_placement_mode;
-use crate::paths::{get_agent_mcp_config_path, get_catalog_skill_dir, get_catalog_skills_dir};
+use crate::core::skill::destination::{registry_path, Destination};
+use crate::paths::{get_catalog_skill_dir, get_catalog_skills_dir};
 use crate::storage::{object_at, update_value};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,14 +54,6 @@ pub struct Receipt {
     restore: Restore,
 }
 
-fn location(root: &Path, t: TargetName, name: &str) -> PathBuf {
-    if t.spec().uses_config_skill_registry {
-        get_agent_mcp_config_path(root, t)
-    } else {
-        get_skill_path(root, t, name)
-    }
-}
-
 impl Review {
     pub fn new(root: &Path, target: TargetName, name: &str, action: Action) -> Self {
         let mut plan = Self {
@@ -82,8 +75,7 @@ impl Review {
         crate::core::validate::validate_skill_name(&self.name)?;
         let scope = Scope::new(root, self.target, &self.name)?;
         let source = get_catalog_skill_dir(&self.name);
-        if self.target.spec().uses_config_skill_registry {
-            let path = location(root, self.target, &self.name);
+        if let Some(path) = registry_path(root, self.target) {
             crate::adapters::grok::skill_paths(&path)?;
             self.registry = Some(registry_fields(&crate::storage::read_value(&path)?));
             if self.action == Action::Add
@@ -153,8 +145,9 @@ impl Review {
         }
         let name = &self.name;
         let target = self.target;
-        let path = location(root, target, name);
-        let restore = if target.spec().uses_config_skill_registry {
+        let destination = Destination::new(root, target, name);
+        let path = destination.path();
+        let restore = if destination.registry() {
             if self.action == Action::Update {
                 return Ok(None);
             }
@@ -283,7 +276,8 @@ fn registry_fields(v: &Value) -> Value {
 
 impl Receipt {
     pub fn undo(&self, root: &Path, target: TargetName) -> anyhow::Result<()> {
-        if self.target != target.to_string() || self.path != location(root, target, &self.name) {
+        let destination = Destination::new(root, target, &self.name);
+        if self.target != target.to_string() || self.path != destination.path() {
             bail!("配布先が変わりました");
         }
         let scope = Scope::new(root, target, &self.name)?;
@@ -292,7 +286,7 @@ impl Receipt {
                 restore_skill_backup(root, &self.name, id, target, false, false)?;
             }
             Restore::Registry { before, after } => {
-                if !target.spec().uses_config_skill_registry {
+                if !destination.registry() {
                     bail!("対象外の設定です");
                 }
                 update_value(&self.path, |v| {

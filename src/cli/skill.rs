@@ -2,7 +2,8 @@ use super::*;
 use crate::catalog::metadata::update_skill_metadata;
 use crate::catalog::store::*;
 use crate::core::placement::SkillPlacementMode;
-use crate::core::skill::plan::{Action, Change, Registration, TargetPlan};
+use crate::core::skill::destination::{Destination, Source};
+use crate::core::skill::plan::{Action, Change, TargetPlan};
 use crate::core::skill::*;
 use crate::core::skill_source::*;
 use crate::error::ErrorCode;
@@ -627,54 +628,13 @@ fn preview_source(
             }
         });
         for &target in &ctx.targets {
-            let change = if target.spec().uses_config_skill_registry && register {
-                Change::Register(Registration::preview(
-                    &root,
-                    target,
-                    id,
-                    Some(get_catalog_skills_dir()),
-                )?)
+            let origin = if register {
+                Source::Import
             } else {
-                let registration = target
-                    .spec()
-                    .uses_config_skill_registry
-                    .then(|| {
-                        Registration::preview(
-                            &root,
-                            target,
-                            id,
-                            Some(get_agent_skills_dir(&root, target)),
-                        )
-                    })
-                    .transpose()?;
-                let mut plan = crate::core::skill::deployment::plan_placement(
-                    &root,
-                    target,
-                    id,
-                    source,
-                    placement_mode,
-                    force,
-                )?;
-                if placement_mode == SkillPlacementMode::Link {
-                    let link_source = if register {
-                        get_catalog_skill_dir(id)
-                    } else {
-                        source.to_path_buf()
-                    };
-                    plan.link_target =
-                        Some(crate::core::placement::stable_link_target(&link_source, id));
-                }
-                if !register
-                    && !force
-                    && fs::symlink_metadata(get_skill_path(&root, target, id)).is_ok()
-                {
-                    plan.blocked = true;
-                    plan.conflict =
-                        Some("Skill already exists for this provider; use --force to replace it");
-                }
-                plan.registration = registration;
-                Change::Directory(plan)
+                Source::Direct
             };
+            let change =
+                Destination::new(&root, target, id).plan(origin, source, placement_mode, force)?;
             targets.push(ImportTarget::Provider(TargetPlan {
                 skill: id.into(),
                 target,
@@ -972,19 +932,15 @@ fn preview_remove(ctx: &ContextOptions, id: &str, disable: bool) -> anyhow::Resu
         let root = ctx.root()?;
         for &target in &ctx.targets {
             let path = get_skill_path(&root, target, id);
-            let uses_registry = target.spec().uses_config_skill_registry;
-            let action = if uses_registry {
+            let destination = Destination::new(&root, target, id);
+            let action = if destination.registry() {
                 "disable"
             } else if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
                 "unlink"
             } else {
                 "remove"
             };
-            let destination = if uses_registry {
-                get_agent_mcp_config_path(&root, target)
-            } else {
-                path.clone()
-            };
+            let destination = destination.path();
             changes.push(json!({
                 "target": target,
                 "path": destination,
@@ -1109,18 +1065,7 @@ fn deploy_directory(
         }
     }
     ctx.for_targets("skill.deploy", id, |target| {
-        crate::core::placement::copy_skill_dir_to_config_with_options(
-            &root, target, id, source, mode, force,
-        )?;
-        if target.spec().uses_config_skill_registry {
-            let config = get_agent_mcp_config_path(&root, target);
-            crate::adapters::grok::register_skill_path(
-                &config,
-                &get_agent_skills_dir(&root, target).display().to_string(),
-            )?;
-            crate::adapters::grok::set_skill_disabled(&config, id, false)?;
-        }
-        Ok(())
+        Destination::new(&root, target, id).deploy(Source::Direct, source, mode, force)
     })?;
     Ok(())
 }

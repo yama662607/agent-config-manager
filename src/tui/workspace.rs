@@ -1,7 +1,7 @@
 use super::app::{ActiveTab, App, Overlay};
 use super::view::Filter;
 use crate::core::skill_history::tracked::{Action, Receipt, Review};
-use crate::paths::get_state_dir;
+use crate::paths::{get_tui_history_path, get_tui_state_path};
 use crate::storage::{object_at, read_value, update_value};
 use crate::types::TargetName;
 use anyhow::{bail, Context};
@@ -9,7 +9,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
 
 #[derive(Default)]
 pub(super) struct Workspace {
@@ -44,18 +43,12 @@ struct Position {
     column: usize,
 }
 
-fn state() -> PathBuf {
-    get_state_dir().join("tui.json")
-}
 fn scope(app: &App) -> String {
     app.project_root
         .canonicalize()
         .unwrap_or_else(|_| app.project_root.clone())
         .display()
         .to_string()
-}
-fn history() -> PathBuf {
-    get_state_dir().join("tui-history.json")
 }
 fn groups(v: &Value, key: &str) -> anyhow::Result<Vec<Group>> {
     match v.get(key) {
@@ -79,13 +72,13 @@ impl App {
             matrix: self.work.matrix,
             column: self.work.column,
         };
-        update_value(&state(), |v| {
+        update_value(&get_tui_state_path(), |v| {
             object_at(v, "views")?.insert(key, serde_json::to_value(pos)?);
             Ok(())
         })
     }
     pub fn restore_position(&mut self) -> anyhow::Result<()> {
-        let data = read_value(&state())?;
+        let data = read_value(&get_tui_state_path())?;
         let key = format!("{}|{:?}", scope(self), self.active_tab);
         if let Some(v) = data["views"].get(&key) {
             let pos: Position = serde_json::from_value(v.clone())?;
@@ -111,7 +104,7 @@ impl App {
             match panel {
                 Overlay::Sets | Overlay::Save => {
                     self.work.sets = serde_json::from_value(
-                        read_value(&state())?
+                        read_value(&get_tui_state_path())?
                             .get("sets")
                             .cloned()
                             .unwrap_or(json!({})),
@@ -121,7 +114,7 @@ impl App {
                     }
                 }
                 Overlay::History | Overlay::Undo => {
-                    self.work.log = groups(&read_value(&history())?, &scope(self))?;
+                    self.work.log = groups(&read_value(&get_tui_history_path())?, &scope(self))?;
                     if panel == Overlay::Undo && !self.work.log.iter().any(|g| !g.undone) {
                         bail!("取り消せる操作がありません");
                     }
@@ -220,7 +213,7 @@ impl App {
     pub(super) fn write_set(&mut self, delete: bool) -> anyhow::Result<()> {
         let name = self.work.name.trim();
         let expected = self.work.sets.get(name).map(|s| json!(s));
-        update_value(&state(), |v| {
+        update_value(&get_tui_state_path(), |v| {
             let sets = object_at(v, "sets")?;
             if sets.get(name) != expected.as_ref() {
                 bail!("セットが変更されました。再度開いてください");
@@ -245,7 +238,7 @@ impl App {
             return Ok(());
         }
         let key = scope(self);
-        update_value(&history(), |v| {
+        update_value(&get_tui_history_path(), |v| {
             let mut log = groups(v, &key)?;
             log.insert(
                 0,
@@ -271,7 +264,7 @@ impl App {
             .context("履歴がありません")?;
         let targets = self.destinations();
         let mut results = vec![];
-        update_value(&history(), |v| {
+        update_value(&get_tui_history_path(), |v| {
             let mut log = groups(v, &key)?;
             let group = log
                 .iter_mut()

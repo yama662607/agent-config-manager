@@ -480,11 +480,10 @@ pub(crate) fn installation_key(root: &Path, target: TargetName) -> String {
         if let TargetName::Profile(instance) = target {
             return format!("{target}:home:{}", instance.home_dir.display());
         }
-        let default_dir = match target.provider() {
-            TargetName::Claude => Some(crate::paths::home_dir().join(".claude")),
-            TargetName::Codex => Some(crate::paths::home_dir().join(".codex")),
-            _ => None,
-        };
+        let default_dir = target
+            .spec()
+            .relocatable_home
+            .map(|home| crate::paths::home_dir().join(home.default_dir));
         match crate::paths::provider_home_override(target) {
             Some(dir) if Some(&dir) != default_dir.as_ref() => {
                 format!("{target}:home:{}", dir.display())

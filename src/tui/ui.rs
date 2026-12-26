@@ -358,10 +358,7 @@ fn destinations(f: &mut Frame, app: &App, single: Option<Row>, area: Rect) -> (R
         "配布先"
     };
     let mut block = frame(title.into(), app.editing);
-    if !app.is_home_scope
-        && app.active_tab != ActiveTab::Plugins
-        && targets.len() != app.targets.len()
-    {
+    if app.shares_project_files() && targets.len() != app.targets.len() {
         block = block.title_bottom(span(" 同じアプリの全プロファイルで共有 ", DIM));
     }
     let inner = block.inner(area);

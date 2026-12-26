@@ -42,6 +42,21 @@ pub fn get_state_dir() -> PathBuf {
     home_dir().join(".acm")
 }
 
+/// Definitions of disabled MCP servers whose provider has no native disabled flag.
+pub fn get_disabled_mcps_dir() -> PathBuf {
+    get_state_dir().join("disabled-mcps")
+}
+
+/// Saved TUI views and skill sets
+pub fn get_tui_state_path() -> PathBuf {
+    get_state_dir().join("tui.json")
+}
+
+/// Undo history of skill changes made in the TUI
+pub fn get_tui_history_path() -> PathBuf {
+    get_state_dir().join("tui-history.json")
+}
+
 pub fn expand_home(value: &str) -> PathBuf {
     if value == "~" {
         home_dir()
@@ -146,11 +161,7 @@ pub fn get_catalog_plugin_dir(id: &str) -> PathBuf {
 }
 
 pub(crate) fn provider_home_env(target: TargetName) -> Option<&'static str> {
-    match target.provider() {
-        TargetName::Claude => Some("CLAUDE_CONFIG_DIR"),
-        TargetName::Codex => Some("CODEX_HOME"),
-        _ => None,
-    }
+    target.spec().relocatable_home.map(|home| home.env)
 }
 
 /// Read the inherited native home before provider commands change directory.
@@ -175,16 +186,14 @@ pub fn provider_home_override(target: TargetName) -> Option<PathBuf> {
 
 /// Resolve a provider-owned path under its home directory, respecting native overrides.
 pub fn provider_home_path(target: TargetName, relative: &str) -> PathBuf {
-    let prefix = match target {
-        TargetName::Claude => ".claude",
-        TargetName::Codex => ".codex",
-        _ => return home_dir().join(relative),
-    };
-    if let Some(dir) = provider_home_override(target) {
-        if target == TargetName::Claude && relative == ".claude.json" {
-            return dir.join(".claude.json");
+    if let (Some(home), Some(dir)) = (
+        target.spec().relocatable_home,
+        provider_home_override(target),
+    ) {
+        if relative == target.spec().home_mcp_config {
+            return home.mcp_config_in(&dir);
         }
-        if let Ok(suffix) = Path::new(relative).strip_prefix(prefix) {
+        if let Ok(suffix) = Path::new(relative).strip_prefix(home.default_dir) {
             return dir.join(suffix);
         }
     }

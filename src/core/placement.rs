@@ -1,4 +1,4 @@
-use crate::paths::{get_catalog_skill_dir, get_skill_path, home_dir, is_home_scope};
+use crate::paths::{get_catalog_skill_dir, get_skill_path, get_state_dir, is_home_scope};
 use crate::types::{SkillPlacement, SkillPlacementState, TargetName};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -115,9 +115,10 @@ pub fn inspect_skill_placement<P: AsRef<Path>>(
     }
 }
 
-/// Prefer the stable catalog entrance only when it resolves to this source.
+/// Prefer `~/.acm/skills` when it resolves to this source, even if the catalog is configured
+/// elsewhere: provider links then survive moving the catalog behind that entrance.
 pub fn stable_link_target<P: AsRef<Path>>(source_dir: P, skill_id: &str) -> PathBuf {
-    let state_target = home_dir().join(".acm").join("skills").join(skill_id);
+    let state_target = get_state_dir().join("skills").join(skill_id);
     if state_target
         .canonicalize()
         .ok()

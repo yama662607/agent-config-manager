@@ -202,8 +202,6 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
         .into_iter()
         .map(|instance| instance.target())
         .collect();
-    // Project MCP/skill files belong to the provider, not to an account.
-    // Process a shared path once even when `all` includes several accounts.
     if !cli.home
         && !cli.catalog
         && matches!(
@@ -211,8 +209,7 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
             Some(Commands::Mcp(_)) | Some(Commands::Skill(_))
         )
     {
-        let mut providers = std::collections::HashSet::new();
-        targets.retain(|target| providers.insert(target.provider()));
+        targets = crate::targets::one_per_provider(&targets);
     }
     let mut ctx = ContextOptions {
         home: cli.home,

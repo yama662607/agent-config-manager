@@ -314,11 +314,19 @@ pub fn plugin_import(source: &Path, id: Option<&str>, force: bool) -> anyhow::Re
     if fs::symlink_metadata(&destination).is_ok() && !force {
         bail!("Plugin {id} already exists; use --force to replace it");
     }
+    // Validate every skill to be indexed before replacing the plugin or creating any links.
+    let mut needs_index = false;
+    for skill in &info.skills {
+        validate_id(skill)?;
+        needs_index |= fs::symlink_metadata(get_catalog_skill_dir(skill)).is_err();
+    }
+    if needs_index {
+        crate::catalog::metadata::load_skills_metadata()?;
+    }
     replace_directory(&destination, |stage| copy_dir_recursive(&source, stage))?;
     register_source(&id, &source, &info)?;
     // Preserve the catalog's standalone skill index without duplicating payloads.
     for skill in &info.skills {
-        validate_id(skill)?;
         let entry = get_catalog_skill_dir(skill);
         if fs::symlink_metadata(&entry).is_err() {
             replace_directory(&entry, |stage| {

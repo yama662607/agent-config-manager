@@ -355,3 +355,50 @@ fn skill_metadata_edits_keep_unknown_fields_and_comments() {
         "replacement"
     );
 }
+
+#[test]
+fn invalid_skill_metadata_preserves_the_existing_link() {
+    let f = Fixture::new();
+    let source = f.skill("alpha");
+    f.ok(&["-g", "skill", "link", source.to_str().unwrap()]);
+    let link = f.catalog.join("skills/alpha");
+    let original = fs::read_link(&link).unwrap();
+    let metadata = f.file(
+        "catalog/skills-metadata.toml",
+        "[skills.alpha]\npinned = 'yes'\n",
+    );
+    let replacement = f.skill("replacement");
+    let error = f.fail(&[
+        "-g",
+        "skill",
+        "link",
+        replacement.to_str().unwrap(),
+        "--as",
+        "alpha",
+    ]);
+    assert!(error.contains("metadata"), "{error}");
+    assert_eq!(fs::read_link(link).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(metadata).unwrap(),
+        "[skills.alpha]\npinned = 'yes'\n"
+    );
+}
+
+#[test]
+fn invalid_skill_metadata_stops_plugin_import_before_replacement() {
+    let f = Fixture::new();
+    let old = f.file("catalog/plugins/bundle/original", "keep");
+    f.file(
+        "catalog/skills-metadata.toml",
+        "[skills.beta]\npinned = 'yes'\n",
+    );
+    for name in ["alpha", "beta"] {
+        f.file(&format!("bundle/skills/{name}/SKILL.md"), "payload");
+    }
+    let source = f.temp.path().join("bundle");
+    let error = f.fail(&["plugin", "import", source.to_str().unwrap(), "--force"]);
+    assert!(error.contains("metadata"), "{error}");
+    assert_eq!(fs::read_to_string(old).unwrap(), "keep");
+    assert!(!f.catalog.join("plugins-metadata.toml").exists());
+    assert!(!f.catalog.join("skills").exists());
+}

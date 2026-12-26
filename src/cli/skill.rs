@@ -277,6 +277,7 @@ pub fn run(ctx: &ContextOptions, args: SkillArgs) -> anyhow::Result<()> {
             if validate {
                 ensure_valid(&path)?;
             }
+            crate::catalog::metadata::load_skills_metadata()?;
             let id = skill_link(&path, id.as_deref(), None, ctx.home)?;
             update_skill_metadata(&id, |meta| {
                 meta.source_url = Some(format_home_path(&path.canonicalize()?));

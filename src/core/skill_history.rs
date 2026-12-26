@@ -95,6 +95,7 @@ struct Backup {
     baseline_before: Option<Tree>,
 }
 
+/// `~/.acm` below the canonical home, so symlink checks cover only the parts ACM owns.
 fn machine_state() -> anyhow::Result<PathBuf> {
     let state = get_state_dir();
     Ok(state

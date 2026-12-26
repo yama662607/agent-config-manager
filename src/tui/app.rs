@@ -440,12 +440,10 @@ impl App {
     ) {
         let mut results = Vec::new();
         let mut failed = Vec::new();
+        let shared = self.shares_project_files();
         let mut providers = std::collections::HashSet::new();
         for &target in targets {
-            if !crate::paths::is_home_scope(&self.project_root)
-                && matches!(self.active_tab, ActiveTab::Skills | ActiveTab::Mcp)
-                && !providers.insert(target.provider())
-            {
+            if shared && !providers.insert(target.provider()) {
                 results.push(format!("{target}: プロジェクトで共有済み"));
                 continue;
             }
@@ -775,22 +773,21 @@ impl App {
         }
     }
 
-    // Project skills and MCP settings are shared by profiles of the same provider.
+    /// Project skills and MCP settings are shared by profiles of the same provider.
+    pub(super) fn shares_project_files(&self) -> bool {
+        !self.is_home_scope && self.active_tab != ActiveTab::Plugins
+    }
+
     pub fn destinations(&self) -> Vec<TargetName> {
-        let mut seen = std::collections::HashSet::new();
-        self.targets
-            .iter()
-            .copied()
-            .filter(|t| {
-                self.is_home_scope
-                    || self.active_tab == ActiveTab::Plugins
-                    || seen.insert(t.provider())
-            })
-            .collect()
+        if self.shares_project_files() {
+            crate::targets::one_per_provider(&self.targets)
+        } else {
+            self.targets.clone()
+        }
     }
 
     pub fn target_label(&self, t: TargetName) -> String {
-        if !self.is_home_scope && self.active_tab != ActiveTab::Plugins {
+        if self.shares_project_files() {
             t.provider().display_name().into()
         } else {
             t.display_name().into()

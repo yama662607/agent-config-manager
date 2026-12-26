@@ -6,6 +6,7 @@ pub mod operations;
 pub mod placement;
 pub mod plugin;
 pub mod plugin_verification;
+pub mod process;
 pub mod publish;
 pub mod skill;
 pub mod skill_history;

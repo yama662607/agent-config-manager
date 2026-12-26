@@ -33,6 +33,16 @@ impl TargetInstance {
     }
 }
 
+/// Project MCP and skill files belong to the provider, so its profiles share one destination.
+pub fn one_per_provider(targets: &[TargetName]) -> Vec<TargetName> {
+    let mut seen = HashSet::new();
+    targets
+        .iter()
+        .copied()
+        .filter(|target| seen.insert(target.provider()))
+        .collect()
+}
+
 /// Target IDs in `default_targets`; empty when the setting is absent.
 pub fn configured_default_targets(config: &toml::Table) -> anyhow::Result<Vec<String>> {
     let Some(value) = config.get("default_targets") else {
@@ -180,26 +190,18 @@ impl TargetRegistry {
                 TargetName::Codex => codex_home_override.as_deref(),
                 _ => None,
             };
-            let default_home = match provider {
-                TargetName::Claude => home.join(".claude"),
-                TargetName::Codex => home.join(".codex"),
-                _ => home
-                    .join(spec.home_skills_dir)
-                    .parent()
-                    .expect("provider skills path has a parent")
-                    .to_path_buf(),
-            };
+            let default_home = home
+                .join(spec.home_skills_dir)
+                .parent()
+                .expect("provider skills path has a parent")
+                .to_path_buf();
             let target_home = override_home.unwrap_or(&default_home).to_path_buf();
-            let (mcp_config, skills_dir, plugins_dir) = if let Some(dir) = override_home {
-                let mcp = match provider {
-                    TargetName::Claude => ".claude.json",
-                    TargetName::Codex => "config.toml",
-                    _ => unreachable!(),
-                };
+            let relocated = spec.relocatable_home.zip(override_home);
+            let (mcp_config, skills_dir, plugins_dir) = if let Some((layout, dir)) = relocated {
                 (
-                    dir.join(mcp),
-                    dir.join("skills"),
-                    spec.home_plugins_dir.map(|_| dir.join("plugins")),
+                    layout.mcp_config_in(dir),
+                    layout.skills_dir_in(dir),
+                    spec.home_plugins_dir.map(|_| layout.plugins_dir_in(dir)),
                 )
             } else {
                 (
@@ -246,9 +248,9 @@ impl TargetRegistry {
             {
                 bail!("invalid or duplicate profile id: {}", profile.id);
             }
-            if !matches!(provider, TargetName::Claude | TargetName::Codex) {
+            let Some(layout) = provider.spec().relocatable_home else {
                 bail!("profiles are not supported for provider {}", provider);
-            }
+            };
             if profile.display_name.trim().is_empty()
                 || profile.short_code.trim().is_empty()
                 || !codes.insert(profile.short_code.to_lowercase())
@@ -269,23 +271,18 @@ impl TargetRegistry {
             }
             let dir = resolve_path(&profile.home_dir, home)
                 .with_context(|| format!("profile {} home_dir", profile.id))?;
-            let mcp_default = match provider {
-                TargetName::Claude => ".claude.json",
-                TargetName::Codex => "config.toml",
-                _ => unreachable!(),
-            };
             let mcp_config = profile
                 .mcp_config
                 .as_deref()
                 .map(|p| resolve_path(p, home))
                 .transpose()?
-                .unwrap_or_else(|| dir.join(mcp_default));
+                .unwrap_or_else(|| layout.mcp_config_in(&dir));
             let skills_dir = profile
                 .skills_dir
                 .as_deref()
                 .map(|p| resolve_path(p, home))
                 .transpose()?
-                .unwrap_or_else(|| dir.join("skills"));
+                .unwrap_or_else(|| layout.skills_dir_in(&dir));
             if provider != TargetName::Claude && profile.plugins_dir.is_some() {
                 bail!(
                     "profile {}: plugins_dir is only supported for Claude",
@@ -299,7 +296,7 @@ impl TargetRegistry {
                         .as_deref()
                         .map(|p| resolve_path(p, home))
                         .transpose()?
-                        .unwrap_or_else(|| dir.join("plugins")),
+                        .unwrap_or_else(|| layout.plugins_dir_in(&dir)),
                 )
             } else {
                 None

@@ -1,6 +1,7 @@
 use crate::catalog::metadata::{load_skills_metadata, update_skill_metadata};
 use crate::catalog::store::{get_skill, parse_skill_frontmatter};
 use crate::core::placement::{copy_dir_recursive, replace_directory};
+use crate::core::process::{run_bounded, BoundedOutput, Limits};
 use crate::core::validate::validate_skill_name;
 use crate::paths::{format_home_path, get_catalog_skill_dir};
 use crate::storage::read_value;
@@ -31,8 +32,19 @@ fn http_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn gh_api(args: &[&str]) -> anyhow::Result<BoundedOutput> {
+    let mut command = Command::new("gh");
+    command.arg("api").args(args);
+    let limits = Limits {
+        timeout: Duration::from_secs(120),
+        stdout: MAX_DOWNLOAD as usize + 1,
+        stderr: 262_144,
+    };
+    run_bounded(command, "gh", "gh", limits, || "Cannot execute gh".into())
+}
+
 fn github_json(endpoint: &str) -> anyhow::Result<Value> {
-    if let Ok(output) = Command::new("gh").args(["api", endpoint]).output() {
+    if let Ok(output) = gh_api(&[endpoint]) {
         if output.status.success() {
             return Ok(serde_json::from_slice(&output.stdout)?);
         }
@@ -57,15 +69,7 @@ fn github_file(source: &GitHubSource, sha: &str, file: &str) -> anyhow::Result<V
         .as_str()
         .strip_prefix("https://api.github.com/")
         .unwrap();
-    if let Ok(output) = Command::new("gh")
-        .args([
-            "api",
-            relative,
-            "-H",
-            "Accept: application/vnd.github.raw+json",
-        ])
-        .output()
-    {
+    if let Ok(output) = gh_api(&[relative, "-H", "Accept: application/vnd.github.raw+json"]) {
         if output.status.success() {
             if output.stdout.len() as u64 > MAX_DOWNLOAD {
                 bail!("Skill file exceeded 16 MiB");

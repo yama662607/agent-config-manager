@@ -4,6 +4,7 @@ use super::plugin::{
     catalog_plugin_ids, installation_key, legacy_home_applies, native_operation_lock,
     parse_plugin_dir, plugin_metadata, update_metadata, validate_plugin_id, MARKETPLACE,
 };
+use super::process::{run_bounded, Limits};
 use crate::paths::{
     expand_home, format_home_path, get_catalog_dir, get_catalog_plugin_dir, is_home_scope,
     read_acm_config,
@@ -13,11 +14,9 @@ use crate::types::TargetName;
 use anyhow::{bail, Context};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 pub fn provider_executable(target: TargetName) -> anyhow::Result<PathBuf> {
     let variable = format!("ACM_{}_BIN", target.provider().as_str().to_uppercase());
@@ -43,67 +42,34 @@ pub fn provider_executable(target: TargetName) -> anyhow::Result<PathBuf> {
     Ok(PathBuf::from(target.spec().default_executable))
 }
 
-fn terminate(child: &mut Child) {
-    #[cfg(unix)]
-    unsafe {
-        // Every provider gets a fresh group, so timeout also stops installer descendants.
-        libc::kill(-(child.id() as i32), libc::SIGKILL);
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn capture(
-    mut reader: impl Read + Send + 'static,
-    cap: usize,
-    sender: mpsc::Sender<anyhow::Result<Vec<u8>>>,
-) {
-    std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = reader
-            .by_ref()
-            .take(cap as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(anyhow::Error::from)
-            .and_then(|_| {
-                if bytes.len() > cap {
-                    bail!("Provider output exceeded the {} byte limit", cap);
-                }
-                Ok(bytes)
-            });
-        let _ = sender.send(result);
-    });
-}
-
 pub(crate) fn validate_provider_paths(target: TargetName, operation: &str) -> anyhow::Result<()> {
-    if let TargetName::Profile(instance) = target {
-        if instance.provider == TargetName::Claude {
-            if operation == "mcp" && instance.mcp_config != instance.home_dir.join(".claude.json") {
-                bail!(
-                    "profile {} has an MCP path that Claude CLI cannot select",
-                    instance.id
-                );
-            }
-            if operation == "plugin"
-                && instance
-                    .plugins_dir
-                    .as_ref()
-                    .is_some_and(|path| *path != instance.home_dir.join("plugins"))
-            {
-                bail!(
-                    "profile {} has a plugin path that Claude CLI cannot select",
-                    instance.id
-                );
-            }
-        }
+    let TargetName::Profile(instance) = target else {
+        return Ok(());
+    };
+    // Only Claude lets a profile override individual paths, and its CLI cannot select them.
+    let Some(home) = target
+        .spec()
+        .relocatable_home
+        .filter(|_| instance.provider == TargetName::Claude)
+    else {
+        return Ok(());
+    };
+    if operation == "mcp" && instance.mcp_config != home.mcp_config_in(&instance.home_dir) {
+        bail!(
+            "profile {} has an MCP path that Claude CLI cannot select",
+            instance.id
+        );
+    }
+    if operation == "plugin"
+        && instance
+            .plugins_dir
+            .as_ref()
+            .is_some_and(|path| *path != home.plugins_dir_in(&instance.home_dir))
+    {
+        bail!(
+            "profile {} has a plugin path that Claude CLI cannot select",
+            instance.id
+        );
     }
     Ok(())
 }
@@ -151,82 +117,33 @@ pub fn bounded_provider_command(
             None => command.env_remove(variable),
         };
     }
-    command
-        .args(args)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command.spawn().with_context(|| format!("Cannot execute {target}; install its CLI or configure provider_commands.{target} / ACM_{}_BIN", target.as_str().to_uppercase()))?;
-    let (stdout_tx, stdout_rx) = mpsc::channel();
-    let (stderr_tx, stderr_rx) = mpsc::channel();
-    capture(child.stdout.take().unwrap(), 1_048_576, stdout_tx);
-    capture(child.stderr.take().unwrap(), 262_144, stderr_tx);
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut stdout = None;
-    let mut stderr = None;
-    let mut status = None;
-    loop {
-        if stdout.is_none() {
-            if let Ok(value) = stdout_rx.try_recv() {
-                stdout = Some(value);
-            }
-        }
-        if stderr.is_none() {
-            if let Ok(value) = stderr_rx.try_recv() {
-                stderr = Some(value);
-            }
-        }
-        if stdout.as_ref().is_some_and(Result::is_err)
-            || stderr.as_ref().is_some_and(Result::is_err)
-        {
-            let message = stdout
-                .as_ref()
-                .and_then(|r| r.as_ref().err())
-                .or_else(|| stderr.as_ref().and_then(|r| r.as_ref().err()))
-                .unwrap()
-                .to_string();
-            terminate(&mut child);
-            bail!("{message}");
-        }
-        if status.is_none() {
-            match child.try_wait() {
-                Ok(value) => status = value,
-                Err(error) => {
-                    terminate(&mut child);
-                    return Err(error.into());
-                }
-            }
-        }
-        if status.is_some() && stdout.is_some() && stderr.is_some() {
-            break;
-        }
-        if Instant::now() >= deadline {
-            terminate(&mut child);
-            bail!("{target} command timed out after {timeout_ms} ms");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let stdout = stdout.unwrap()?;
-    let stderr = stderr.unwrap()?;
-    if !status.unwrap().success() {
+    command.args(args).current_dir(root);
+    let output = run_bounded(
+        command,
+        &target.to_string(),
+        "Provider",
+        Limits {
+            timeout: Duration::from_millis(timeout_ms),
+            stdout: 1_048_576,
+            stderr: 262_144,
+        },
+        || {
+            format!("Cannot execute {target}; install its CLI or configure provider_commands.{target} / ACM_{}_BIN", target.as_str().to_uppercase())
+        },
+    )?;
+    if !output.status.success() {
         // Output can contain provider credentials; never expose it unredacted.
         bail!(
             "{target} command failed: {}",
             redact_text(&format!(
                 "{} {}",
-                String::from_utf8_lossy(&stderr),
-                String::from_utf8_lossy(&stdout)
+                String::from_utf8_lossy(&output.stderr),
+                String::from_utf8_lossy(&output.stdout)
             ))
             .trim()
         );
     }
-    Ok(String::from_utf8(stdout)
+    Ok(String::from_utf8(output.stdout)
         .context("Provider returned non-UTF-8 output")?
         .trim()
         .to_owned())

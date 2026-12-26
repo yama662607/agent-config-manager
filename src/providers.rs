@@ -1,4 +1,28 @@
 use crate::types::TargetName;
+use std::path::{Path, PathBuf};
+
+/// Layout of a provider home that an environment variable or a profile can move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelocatableHome {
+    /// Default directory relative to `~`.
+    pub default_dir: &'static str,
+    /// Environment variable the provider reads to select another directory.
+    pub env: &'static str,
+    /// MCP config file inside a selected directory.
+    pub mcp_config: &'static str,
+}
+
+impl RelocatableHome {
+    pub fn mcp_config_in(&self, dir: &Path) -> PathBuf {
+        dir.join(self.mcp_config)
+    }
+    pub fn skills_dir_in(&self, dir: &Path) -> PathBuf {
+        dir.join("skills")
+    }
+    pub fn plugins_dir_in(&self, dir: &Path) -> PathBuf {
+        dir.join("plugins")
+    }
+}
 
 /// Declarative specification of a provider's paths, formats, and capabilities.
 ///
@@ -22,6 +46,8 @@ pub struct ProviderSpec {
     pub default_executable: &'static str,
     /// Provider CLI version against which plugin lifecycle was verified.
     pub validated_version: &'static str,
+    /// Set when the provider home can be moved, which also makes profiles possible.
+    pub relocatable_home: Option<RelocatableHome>,
 
     // --- MCP Configuration ---
     /// Home-scope MCP config path relative to `~`.
@@ -79,6 +105,11 @@ pub const CLAUDE_SPEC: ProviderSpec = ProviderSpec {
     aliases: &["claude", "claude-code", "c"],
     default_executable: "claude",
     validated_version: "2.1.261",
+    relocatable_home: Some(RelocatableHome {
+        default_dir: ".claude",
+        env: "CLAUDE_CONFIG_DIR",
+        mcp_config: ".claude.json",
+    }),
 
     home_mcp_config: ".claude.json",
     project_mcp_config: ".mcp.json",
@@ -113,6 +144,11 @@ pub const CODEX_SPEC: ProviderSpec = ProviderSpec {
     aliases: &["codex", "x"],
     default_executable: "codex",
     validated_version: "0.149.0",
+    relocatable_home: Some(RelocatableHome {
+        default_dir: ".codex",
+        env: "CODEX_HOME",
+        mcp_config: "config.toml",
+    }),
 
     home_mcp_config: ".codex/config.toml",
     project_mcp_config: ".codex/config.toml",
@@ -151,6 +187,7 @@ pub const ANTIGRAVITY_SPEC: ProviderSpec = ProviderSpec {
     aliases: &["antigravity", "agy", "a", "g"],
     default_executable: "agy",
     validated_version: "1.1.27",
+    relocatable_home: None,
 
     home_mcp_config: ".gemini/config/mcp_config.json",
     project_mcp_config: ".agents/mcp_config.json",
@@ -185,6 +222,7 @@ pub const GROK_SPEC: ProviderSpec = ProviderSpec {
     aliases: &["grok", "k"],
     default_executable: "grok",
     validated_version: "1.0.5",
+    relocatable_home: None,
 
     home_mcp_config: ".grok/config.toml",
     project_mcp_config: ".grok/config.toml",
@@ -219,6 +257,7 @@ pub const DEEPSEEK_SPEC: ProviderSpec = ProviderSpec {
     aliases: &["deepseek", "dsh", "deepseek-harness", "ds", "s"],
     default_executable: "dsh",
     validated_version: "0.2.1-rc.2",
+    relocatable_home: None,
 
     home_mcp_config: ".dsh/cordis.patch.yml",
     project_mcp_config: ".dsh/cordis.patch.yml",

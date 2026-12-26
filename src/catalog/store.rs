@@ -63,6 +63,9 @@ pub fn parse_skill_frontmatter(content: &str) -> SkillFrontmatter {
     }
 }
 
+/// Formats read before `catalog.toml` existed, in order of precedence.
+const LEGACY_CATALOGS: [&str; 3] = ["catalog.json", "catalog.yaml", "catalog.yml"];
+
 fn raw_catalog() -> anyhow::Result<Value> {
     let path = get_catalog_path();
     let mut raw = if path.exists() {
@@ -70,19 +73,17 @@ fn raw_catalog() -> anyhow::Result<Value> {
             bail!("Catalog file too large");
         }
         read_value(&path)?
-    } else if get_catalog_dir().join("catalog.json").exists() {
-        read_value(&get_catalog_dir().join("catalog.json"))?
     } else {
-        let yaml_path = ["catalog.yaml", "catalog.yml"]
+        let legacy = LEGACY_CATALOGS
             .iter()
             .map(|name| get_catalog_dir().join(name))
-            .find(|p| p.exists());
-        if let Some(path) = yaml_path {
-            serde_json::to_value(serde_yaml::from_str::<serde_yaml::Value>(
+            .find(|path| path.exists());
+        match legacy {
+            Some(path) if path.extension().is_some_and(|e| e == "json") => read_value(&path)?,
+            Some(path) => serde_json::to_value(serde_yaml::from_str::<serde_yaml::Value>(
                 &fs::read_to_string(&path)?,
-            )?)?
-        } else {
-            json!({"version": CATALOG_VERSION, "mcps": {}})
+            )?)?,
+            None => json!({"version": CATALOG_VERSION, "mcps": {}}),
         }
     };
     let obj = raw.as_object_mut().context("Catalog must be an object")?;
@@ -143,7 +144,7 @@ fn persist_catalog(raw: &Value) -> anyhow::Result<()> {
             }
         }
     }
-    for legacy in ["catalog.json", "catalog.yaml", "catalog.yml"] {
+    for legacy in LEGACY_CATALOGS {
         let path = get_catalog_dir().join(legacy);
         let backup = get_catalog_dir().join(format!("{legacy}.bak"));
         if path.exists() && !backup.exists() {

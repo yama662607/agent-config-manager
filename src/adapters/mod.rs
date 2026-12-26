@@ -1,7 +1,7 @@
 pub mod deepseek;
 pub mod grok;
 
-use crate::paths::{get_state_dir, home_dir};
+use crate::paths::{get_disabled_mcps_dir, home_dir};
 use crate::storage::{object_at, read_value, update_value, write_value, FileLock};
 use crate::types::{McpRecipe, TargetName, TransportType};
 use anyhow::{bail, Context};
@@ -185,9 +185,7 @@ pub fn native_definition(
 fn disabled_path(path: &Path) -> PathBuf {
     let key = crate::storage::canonical_destination(path);
     let hash = format!("{:x}", Sha256::digest(key.to_string_lossy().as_bytes()));
-    get_state_dir()
-        .join("disabled-mcps")
-        .join(format!("{hash}.json"))
+    get_disabled_mcps_dir().join(format!("{hash}.json"))
 }
 
 fn operation_lock(path: &Path) -> PathBuf {

@@ -283,38 +283,54 @@ pub fn run_doctor<P: AsRef<Path>>(
             }
         }
     }
-    if let Ok(status) = crate::core::mcp::get_mcp_workspace_status(root, targets) {
-        for server in status.servers {
-            for (target, state) in server.state {
-                if state == "differs" {
+    match crate::core::mcp::get_mcp_workspace_status(root, targets) {
+        Ok(status) => {
+            for server in status.servers {
+                for (target, state) in server.state {
+                    if state == "differs" {
+                        report.add(
+                            "Drift",
+                            format!("{target}/{} differs from catalog", server.name),
+                            CheckStatus::Warning,
+                            Some(
+                                "Use mcp update to deploy or mcp adopt to save the native recipe"
+                                    .into(),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        Err(error) => report.add(
+            "Drift",
+            "Could not compare MCP definitions with the catalog",
+            CheckStatus::Error,
+            Some(format!("{error:#}")),
+        ),
+    }
+    match crate::core::discovery::plugin_drift() {
+        Ok(drift) => {
+            for plugin in drift.as_array().into_iter().flatten() {
+                if plugin["state"] != "current" {
                     report.add(
-                        "Drift",
-                        format!("{target}/{} differs from catalog", server.name),
-                        CheckStatus::Warning,
-                        Some(
-                            "Use mcp update to deploy or mcp adopt to save the native recipe"
-                                .into(),
+                        "Plugins",
+                        format!(
+                            "{}: {}",
+                            plugin["name"].as_str().unwrap_or("plugin"),
+                            plugin["state"].as_str().unwrap_or("unknown")
                         ),
+                        CheckStatus::Warning,
+                        None,
                     );
                 }
             }
         }
-    }
-    if let Ok(drift) = crate::core::discovery::plugin_drift() {
-        for plugin in drift.as_array().into_iter().flatten() {
-            if plugin["state"] != "current" {
-                report.add(
-                    "Plugins",
-                    format!(
-                        "{}: {}",
-                        plugin["name"].as_str().unwrap_or("plugin"),
-                        plugin["state"].as_str().unwrap_or("unknown")
-                    ),
-                    CheckStatus::Warning,
-                    None,
-                );
-            }
-        }
+        Err(error) => report.add(
+            "Plugins",
+            "Could not compare plugins with their sources",
+            CheckStatus::Error,
+            Some(format!("{error:#}")),
+        ),
     }
     Ok(report)
 }

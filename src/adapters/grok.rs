@@ -1,28 +1,7 @@
-pub use super::sanitize_server_key;
 use crate::storage::{object_at, read_value, update_value};
-use crate::types::{McpRecipe, TargetName};
 use anyhow::Context;
 use serde_json::{json, Value};
 use std::path::Path;
-
-pub fn get_mcp_servers<P: AsRef<Path>>(
-    path: P,
-) -> anyhow::Result<std::collections::HashMap<String, super::ServerInfo>> {
-    super::get_mcp_servers(TargetName::Grok, path)
-}
-pub fn add_mcp_to_config<P: AsRef<Path>>(
-    path: P,
-    name: &str,
-    recipe: &McpRecipe,
-) -> anyhow::Result<String> {
-    super::add_mcp_to_config(TargetName::Grok, path, name, recipe)
-}
-pub fn remove_mcp_from_config<P: AsRef<Path>>(path: P, name: &str) -> anyhow::Result<()> {
-    super::remove_mcp_from_config(TargetName::Grok, path, name)
-}
-pub fn set_mcp_enabled<P: AsRef<Path>>(path: P, name: &str, enabled: bool) -> anyhow::Result<()> {
-    super::set_mcp_enabled(TargetName::Grok, path, name, enabled)
-}
 
 fn update_list(path: &Path, field: &str, item: &str, present: bool) -> anyhow::Result<bool> {
     update_value(path, |value| {
@@ -44,9 +23,6 @@ fn update_list(path: &Path, field: &str, item: &str, present: bool) -> anyhow::R
 
 pub fn register_skill_path<P: AsRef<Path>>(path: P, dir: &str) -> anyhow::Result<bool> {
     update_list(path.as_ref(), "paths", dir, true)
-}
-pub fn unregister_skill_path<P: AsRef<Path>>(path: P, dir: &str) -> anyhow::Result<bool> {
-    update_list(path.as_ref(), "paths", dir, false)
 }
 pub fn set_skill_disabled<P: AsRef<Path>>(
     path: P,

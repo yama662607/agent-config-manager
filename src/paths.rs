@@ -70,27 +70,6 @@ pub fn read_acm_config() -> anyhow::Result<toml::Table> {
     }
 }
 
-pub fn default_targets() -> anyhow::Result<Vec<TargetName>> {
-    let config = read_acm_config()?;
-    if let Some(value) = config.get("default_targets") {
-        let values = value
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("default_targets must be an array"))?;
-        if !values.is_empty() {
-            return values
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .ok_or_else(|| anyhow::anyhow!("default_targets must contain strings"))?
-                        .parse()
-                        .map_err(anyhow::Error::msg)
-                })
-                .collect();
-        }
-    }
-    Ok(TargetName::all().to_vec())
-}
-
 pub fn discover_project(start: &Path) -> anyhow::Result<PathBuf> {
     let start = start.canonicalize()?;
     if is_home_scope(&start) || home_dir().parent() == Some(start.as_path()) {

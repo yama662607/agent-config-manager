@@ -142,10 +142,6 @@ pub fn mutate_catalog<T>(
     Ok(result)
 }
 
-pub fn init_catalog() -> anyhow::Result<()> {
-    mutate_catalog(|_| Ok(()))
-}
-
 /// A read never initializes, rewrites, or silently repairs a catalog.
 pub fn load_catalog() -> anyhow::Result<CatalogFile> {
     let raw = raw_catalog()?;
@@ -200,23 +196,6 @@ pub fn load_catalog() -> anyhow::Result<CatalogFile> {
     }
     catalog.skills = discovered;
     Ok(catalog)
-}
-
-pub fn write_catalog_atomic(catalog: &CatalogFile) -> anyhow::Result<()> {
-    mutate_catalog(|raw| {
-        let current = object_at(raw, "mcps")?;
-        current.retain(|id, _| catalog.mcps.contains_key(id));
-        for (id, entry) in &catalog.mcps {
-            let fields = serde_json::to_value(entry)?;
-            let existing = current
-                .entry(id)
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .context("Invalid MCP entry")?;
-            existing.extend(fields.as_object().unwrap().clone());
-        }
-        Ok(())
-    })
 }
 
 pub fn list_mcps() -> anyhow::Result<Vec<McpCatalogEntry>> {

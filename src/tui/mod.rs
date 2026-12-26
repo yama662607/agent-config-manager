@@ -1,6 +1,12 @@
 pub mod app;
 mod batch;
+mod matrix;
 mod mouse;
+mod navigation;
+
+fn fits_terminal(width: u16, height: u16) -> bool {
+    width >= 32 && height >= 9
+}
 pub mod ui;
 pub mod view;
 mod workspace;

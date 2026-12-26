@@ -1,5 +1,6 @@
 pub mod discovery;
 pub mod doctor;
+pub mod editor;
 pub mod mcp;
 pub mod operations;
 pub mod payload;

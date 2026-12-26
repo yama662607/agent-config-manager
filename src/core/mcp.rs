@@ -316,22 +316,92 @@ pub fn mcp_remove<P: AsRef<Path>>(
     Ok(())
 }
 
+pub(crate) fn parse_edited_recipe(data: &[u8]) -> anyhow::Result<McpRecipe> {
+    let value: serde_json::Value = serde_json::from_slice(data)
+        .context("Edited MCP recipe must be valid JSON; provider settings were not changed")?;
+    for field in value
+        .as_object()
+        .context("MCP recipe must be a JSON object")?
+        .keys()
+    {
+        if !["command", "args", "url", "cwd", "env", "transport"].contains(&field.as_str()) {
+            bail!("Unknown MCP recipe field: {field}; provider settings were not changed");
+        }
+    }
+    let recipe: McpRecipe = serde_json::from_value(value)
+        .context("Invalid MCP recipe; provider settings were not changed")?;
+    crate::adapters::validate_recipe(&recipe)?;
+    Ok(recipe)
+}
+
+pub(crate) fn mcp_native_identity(
+    root: &Path,
+    mcp: &McpStatus,
+    target: TargetName,
+) -> anyhow::Result<(String, crate::adapters::ServerInfo)> {
+    let entries = crate::catalog::store::list_mcps()?;
+    let servers = get_mcp_servers(target, get_agent_mcp_config_path(root, target))?;
+    let mut matches = servers.into_iter().filter(|(name, info)| {
+        let canonical = info
+            .recipe
+            .as_ref()
+            .and_then(|recipe| match_entry(&entries, name, recipe))
+            .map(|entry| entry.id.as_str())
+            .unwrap_or(name.as_str());
+        canonical == mcp.name
+    });
+    let selected = matches
+        .next()
+        .context("MCP definition no longer exists on this target; refresh and try again")?;
+    if matches.next().is_some() {
+        bail!("Multiple native MCP definitions match this item; resolve the ambiguity using the CLI first");
+    }
+    Ok(selected)
+}
+
+/// Use the same saved or catalog definition as CLI enable. Never copy
+/// another target's local recipe into a missing target.
+pub(crate) fn toggle_mcp(root: &Path, mcp: &McpStatus, target: TargetName) -> anyhow::Result<bool> {
+    let state = mcp.state.get(&target).copied().unwrap_or(McpState::Missing);
+    if state == McpState::Missing {
+        enable(root, &mcp.name, &[target], Lookup::Selected)?;
+    } else {
+        let (key, _) = mcp_native_identity(root, mcp, target)?;
+        if state.is_active() {
+            mcp_disable(root, &key, &[target])?;
+        } else {
+            mcp_enable(root, &key, &[target])?;
+        }
+    }
+    Ok(!state.is_active())
+}
+
 pub fn mcp_enable<P: AsRef<Path>>(
     root: P,
     name: &str,
     targets: &[TargetName],
 ) -> anyhow::Result<()> {
+    enable(root.as_ref(), name, targets, Lookup::Cli)
+}
+
+enum Lookup {
+    // Keep CLI alias resolution. A selected row already has a canonical ID
+    // and must never pick a different package with the same short name.
+    Cli,
+    Selected,
+}
+
+fn enable(root: &Path, name: &str, targets: &[TargetName], lookup: Lookup) -> anyhow::Result<()> {
     let entries = list_mcps()?;
     let mut changed = false;
     for &target in targets {
-        let native = find_native_server(root.as_ref(), target, &entries, name)?;
+        let native = find_native_server(root, target, &entries, name)?;
         if let Some((key, _)) = native.found {
             set_mcp_enabled(target, native.path, &key, true)?;
             changed = true;
-        } else if let Some(entry) = entries
-            .iter()
-            .find(|e| e.id == name || sanitize_server_key(&e.id) == name)
-        {
+        } else if let Some(entry) = entries.iter().find(|e| {
+            e.id == name || (matches!(lookup, Lookup::Cli) && sanitize_server_key(&e.id) == name)
+        }) {
             add_mcp_to_config(target, native.path, name, &entry.recipe)?;
             changed = true;
         }

@@ -1270,3 +1270,117 @@ fn registry_review_and_undo_do_not_overwrite_later_changes() {
     assert_eq!(toml_file(&config)["skills"]["disabled"][0], "other");
     assert!(toml_file(&config)["skills"].get("paths").is_none());
 }
+
+#[test]
+fn tui_enables_missing_mcp_from_catalog_without_copying_local_changes() {
+    let _lock = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture = Fixture::new();
+    fixture.ok(&[
+        "-g",
+        "mcp",
+        "add",
+        "@scope/server-echo",
+        "--command",
+        "other",
+    ]);
+    fixture.ok(&["-g", "mcp", "add", "echo", "--command", "catalog"]);
+    let _env = IsolatedEnvironment::new(&fixture);
+    let claude = fixture.project.join(".mcp.json");
+    write(&claude, r#"{"mcpServers":{"echo":{"command":"local"}}}"#);
+    let mut app = App::new(
+        fixture.project.clone(),
+        vec![TargetName::Claude, TargetName::Codex],
+    );
+    app.active_tab = ActiveTab::Mcp;
+    for code in [
+        KeyCode::Right,
+        KeyCode::Down,
+        KeyCode::Char(' '),
+        KeyCode::Enter,
+        KeyCode::Char('y'),
+    ] {
+        app.handle_key(make_key(code));
+    }
+    assert_eq!(json_file(&claude)["mcpServers"]["echo"]["command"], "local");
+    assert_eq!(
+        toml_file(&fixture.project.join(".codex/config.toml"))["mcp_servers"]["echo"]["command"],
+        "catalog"
+    );
+}
+
+#[test]
+fn tui_warns_about_ignored_project_mcp_config() {
+    let _lock = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    f.ok(&["-g", "mcp", "add", "echo", "--command", "catalog"]);
+    let _env = IsolatedEnvironment::new(&f);
+    write(
+        &f.project.join(".mcp.json"),
+        r#"{"mcpServers":{"echo":{"command":"local"}}}"#,
+    );
+    let mut app = App::new(
+        f.project.clone(),
+        vec![TargetName::Claude, TargetName::Antigravity],
+    );
+    press(&mut app, '2');
+    for code in [
+        KeyCode::Right,
+        KeyCode::Down,
+        KeyCode::Char(' '),
+        KeyCode::Enter,
+        KeyCode::Char('y'),
+    ] {
+        app.handle_key(make_key(code));
+    }
+    assert!(f.project.join(".agents/mcp_config.json").is_file());
+    let text = screen(&mut app, 100, 25);
+    assert!(text.contains("--home"), "{text}");
+    assert!(!text.contains("有効にしました"));
+}
+
+#[cfg(unix)]
+#[test]
+fn tui_selects_the_filtered_doctor_repair_report() {
+    let _lock = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    let _env = IsolatedEnvironment::new(&f);
+    let link = f.project.join(".codex/skills/lostlink");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(f.temp.path().join("missing"), &link).unwrap();
+    let mut app = App::new(f.project.clone(), vec![TargetName::Codex]);
+    for key in "4/lostlink".chars() {
+        press(&mut app, key);
+    }
+    enter(&mut app);
+    press(&mut app, ' ');
+    press(&mut app, 'y');
+    enter(&mut app);
+    assert!(fs::symlink_metadata(link).is_err());
+    assert_eq!(app.rows().len(), 1);
+    let text = screen(&mut app, 110, 22);
+    assert!(text.contains("› "), "{text}");
+}
+
+#[test]
+fn tui_reloads_skill_text_on_refresh_and_selection_change() {
+    let _lock = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    let _env = IsolatedEnvironment::new(&f);
+    catalog_skill();
+    add_skill(
+        "beta",
+        "---\nname: beta\ndescription: Second test entry.\n---\nSecond content",
+    )
+    .unwrap();
+    let mut app = App::new(f.project.clone(), vec![TargetName::Codex]);
+    press(&mut app, 'i');
+    assert!(screen(&mut app, 100, 30).contains("Original content"));
+    let path = f.catalog.join("skills/alpha/SKILL.md");
+    let original = fs::read_to_string(&path).unwrap();
+    write(&path, &original.replace("Original content", "New body"));
+    assert!(screen(&mut app, 100, 30).contains("Original content"));
+    ctrl(&mut app, 'l');
+    assert!(screen(&mut app, 100, 30).contains("New body"));
+    press(&mut app, 'j');
+    assert!(screen(&mut app, 100, 30).contains("Second content"));
+}

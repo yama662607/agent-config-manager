@@ -46,6 +46,14 @@ impl TargetName {
             _ => self.spec().display_name,
         }
     }
+    pub(crate) fn compact_label(&self, width: usize) -> &'static str {
+        match self {
+            Self::DeepSeek => "DeepSeek",
+            Self::Claude if width < 12 => "Claude",
+            _ => self.display_name(),
+        }
+    }
+
     pub fn short_code(&self) -> &'static str {
         match self {
             Self::Profile(instance) => &instance.short_code,

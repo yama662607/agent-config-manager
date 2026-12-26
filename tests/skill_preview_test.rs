@@ -175,3 +175,49 @@ fn link_preview_propagates_distribution_conflicts_and_allows_link_repointing() {
         replacement.canonicalize().unwrap()
     );
 }
+
+#[test]
+fn direct_grok_import_previews_registration_inside_the_copy() {
+    let f = Fixture::new();
+    let source = f.skill("probe");
+    let plan = f.json(&[
+        "skill",
+        "import",
+        source.to_str().unwrap(),
+        "--home",
+        "-t",
+        "grok",
+        "--no-catalog",
+        "--dry-run",
+    ]);
+    let targets = plan["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["action"], "copy");
+    assert_eq!(targets[0]["registration"]["action"], "register");
+    assert_eq!(targets[0]["registration"]["scope"], "directory-wide");
+    assert!(!f.home.join(".grok/config.toml").exists());
+}
+
+#[test]
+fn add_force_never_previews_overwriting_a_catalog_entry() {
+    let f = Fixture::new();
+    let source = f.skill("probe");
+    let old = f.file("catalog/skills/probe/SKILL.md", "original");
+    let plan = f.json(&[
+        "-g",
+        "skill",
+        "add",
+        "probe",
+        "--file",
+        source.join("SKILL.md").to_str().unwrap(),
+        "--force",
+        "--dry-run",
+    ]);
+    assert_eq!(plan["blocked"], true);
+    assert_eq!(plan["targets"][0]["blocked"], true);
+    assert!(plan["targets"][0]["conflict"]
+        .as_str()
+        .unwrap()
+        .contains("import --force"));
+    assert_eq!(fs::read_to_string(old).unwrap(), "original");
+}

@@ -2,6 +2,7 @@ use super::*;
 use crate::catalog::metadata::update_skill_metadata;
 use crate::catalog::store::*;
 use crate::core::placement::SkillPlacementMode;
+use crate::core::skill::plan::{Action, Change, Registration, TargetPlan};
 use crate::core::skill::*;
 use crate::core::skill_source::*;
 use crate::error::ErrorCode;
@@ -438,6 +439,67 @@ fn ensure_valid(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ImportTarget {
+    Provider(TargetPlan),
+    Catalog {
+        target: &'static str,
+        skill: String,
+        path: PathBuf,
+        action: Action,
+        blocked: bool,
+        changes: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conflict: Option<&'static str>,
+    },
+}
+impl ImportTarget {
+    // The existing dry-run contract treats the literal target "catalog" as the
+    // catalog row, even when that name is also used as a profile ID.
+    fn is_catalog_row(&self) -> bool {
+        match self {
+            Self::Provider(plan) => plan.target.as_str() == "catalog",
+            Self::Catalog { .. } => true,
+        }
+    }
+
+    fn block_catalog_replacement(&mut self) {
+        if !self.is_catalog_row() {
+            return;
+        }
+        let (blocked, conflict) = match self {
+            Self::Catalog {
+                blocked, conflict, ..
+            } => (blocked, conflict),
+            Self::Provider(TargetPlan {
+                change: Change::Directory(d),
+                ..
+            }) => (&mut d.blocked, &mut d.conflict),
+            _ => return,
+        };
+        *blocked = true;
+        *conflict = Some("Catalog skill exists; use skill import --force to replace it");
+    }
+
+    fn blocked(&self) -> bool {
+        match self {
+            Self::Provider(p) => p.blocked(),
+            Self::Catalog { blocked, .. } => *blocked,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportPlan {
+    ok: bool,
+    dry_run: bool,
+    operation: &'static str,
+    blocked: bool,
+    targets: Vec<ImportTarget>,
+}
+
 fn preview_source(
     ctx: &ContextOptions,
     id: &str,
@@ -445,7 +507,7 @@ fn preview_source(
     placement: &PlacementArgs,
     force: bool,
     register: bool,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<ImportPlan> {
     crate::core::validate::validate_skill_name(id)?;
     if !source.join("SKILL.md").is_file() {
         bail!("No SKILL.md in {}", source.display());
@@ -461,31 +523,27 @@ fn preview_source(
             }
         });
         for &target in &ctx.targets {
-            let registration = if target.spec().uses_config_skill_registry {
-                let config = get_agent_mcp_config_path(&root, target);
-                let directory = if register {
-                    get_catalog_skills_dir()
-                } else {
-                    get_agent_skills_dir(&root, target)
-                };
-                let registered = crate::adapters::grok::is_skill_path_registered(
-                    &config,
-                    &directory.display().to_string(),
-                )?;
-                let disabled = crate::adapters::grok::is_skill_disabled(&config, id)?;
-                Some(
-                    json!({"path":config,"action":if registered && !disabled {"unchanged"} else {"register"},"directory":directory,"scope":"directory-wide","blocked":false}),
-                )
+            let change = if target.spec().uses_config_skill_registry && register {
+                Change::Register(Registration::preview(
+                    &root,
+                    target,
+                    id,
+                    Some(get_catalog_skills_dir()),
+                )?)
             } else {
-                None
-            };
-            if target.spec().uses_config_skill_registry && register {
-                let mut plan = registration.unwrap();
-                plan["target"] = json!(target);
-                plan["skill"] = json!(id);
-                targets.push(plan);
-            } else {
-                let mut plan = crate::core::skill_history::preview_skill_placement(
+                let registration = target
+                    .spec()
+                    .uses_config_skill_registry
+                    .then(|| {
+                        Registration::preview(
+                            &root,
+                            target,
+                            id,
+                            Some(get_agent_skills_dir(&root, target)),
+                        )
+                    })
+                    .transpose()?;
+                let mut plan = crate::core::skill_history::plan_placement(
                     &root,
                     target,
                     id,
@@ -499,39 +557,60 @@ fn preview_source(
                     } else {
                         source.to_path_buf()
                     };
-                    plan["linkTarget"] =
-                        json!(crate::core::placement::stable_link_target(&link_source, id));
+                    plan.link_target =
+                        Some(crate::core::placement::stable_link_target(&link_source, id));
                 }
                 if !register
                     && !force
                     && fs::symlink_metadata(get_skill_path(&root, target, id)).is_ok()
                 {
-                    plan["blocked"] = json!(true);
-                    plan["conflict"] =
-                        json!("Skill already exists for this provider; use --force to replace it");
+                    plan.blocked = true;
+                    plan.conflict =
+                        Some("Skill already exists for this provider; use --force to replace it");
                 }
-                if let Some(registration) = registration {
-                    plan["registration"] = registration;
-                }
-                targets.push(plan);
-            }
+                plan.registration = registration;
+                Change::Directory(plan)
+            };
+            targets.push(ImportTarget::Provider(TargetPlan {
+                skill: id.into(),
+                target,
+                mode: None,
+                change,
+            }));
         }
     }
     if register {
         let destination = get_catalog_skill_dir(id);
         let same = destination.canonicalize().ok() == source.canonicalize().ok();
-        targets.push(json!({"target":"catalog","skill":id,"path":destination,"action":if same {"unchanged"} else {"import"},"blocked":fs::symlink_metadata(&destination).is_ok() && !same && !force,"changes":crate::core::payload::directory_changes(Some(&destination),Some(source))?}));
+        targets.push(ImportTarget::Catalog {
+            target: "catalog",
+            skill: id.into(),
+            action: if same {
+                Action::Unchanged
+            } else {
+                Action::Import
+            },
+            blocked: fs::symlink_metadata(&destination).is_ok() && !same && !force,
+            changes: crate::core::payload::directory_changes(Some(&destination), Some(source))?,
+            path: destination,
+            conflict: None,
+        });
     }
-    Ok(
-        json!({"ok":true,"dryRun":true,"operation":"skill.import","blocked":targets.iter().any(|target|target["blocked"]==true),"targets":targets}),
-    )
+    let blocked = targets.iter().any(ImportTarget::blocked);
+    Ok(ImportPlan {
+        ok: true,
+        dry_run: true,
+        operation: "skill.import",
+        blocked,
+        targets,
+    })
 }
 
 fn preview(ctx: &ContextOptions, command: &SkillSubcommands) -> anyhow::Result<()> {
     match command {
-        SkillSubcommands::Update { id,force,placement } if !ctx.catalog => ctx.output(preview_skill_update(&ctx.root()?,id.as_deref(),&ctx.targets,*force,mode(placement))?),
-        SkillSubcommands::Add { id,file:None,force,placement,.. } if !ctx.catalog => ctx.output(preview_skill_add(&ctx.root()?,id,&ctx.targets,mode(placement),*force)?),
-        SkillSubcommands::Enable { id } if !ctx.catalog => ctx.output(preview_skill_add(&ctx.root()?,id,&ctx.targets,None,false)?),
+        SkillSubcommands::Update { id,force,placement } if !ctx.catalog => ctx.output(plan_skill_update(&ctx.root()?,id.as_deref(),&ctx.targets,*force,mode(placement))?),
+        SkillSubcommands::Add { id,file:None,force,placement,.. } if !ctx.catalog => ctx.output(plan_skill_add(&ctx.root()?,id,&ctx.targets,mode(placement),*force)?),
+        SkillSubcommands::Enable { id } if !ctx.catalog => ctx.output(plan_skill_add(&ctx.root()?,id,&ctx.targets,None,false)?),
         SkillSubcommands::Add { id,file:Some(file),no_register,force,placement,.. } => {
             if *no_register && !ctx.catalog && placement.link && file.file_name().is_none_or(|name| name != "SKILL.md") {
                 bail!("--link with --no-register requires a SKILL.md path; use --copy for a standalone Markdown file");
@@ -544,8 +623,10 @@ fn preview(ctx: &ContextOptions, command: &SkillSubcommands) -> anyhow::Result<(
             // replaced with the dedicated import --force operation.
             if register && fs::symlink_metadata(get_catalog_skill_dir(id)).is_ok()
                 && get_catalog_skill_dir(id).canonicalize().ok() != source.canonicalize().ok() {
-                for target in plan["targets"].as_array_mut().unwrap() {if target["target"]=="catalog" {target["blocked"]=json!(true);target["conflict"]=json!("Catalog skill exists; use skill import --force to replace it");}}
-                plan["blocked"] = json!(true);
+                for item in &mut plan.targets {
+                    item.block_catalog_replacement();
+                }
+                plan.blocked=true;
             }
             ctx.output(plan)
         }
@@ -571,9 +652,9 @@ fn preview(ctx: &ContextOptions, command: &SkillSubcommands) -> anyhow::Result<(
                 let Some(source)=meta.source_url.as_deref() else {results.push(json!({"id":entry.id,"state":"no-source","skipped":true}));continue;};
                 if source.starts_with("https://") {
                     let downloaded=download_skill(source,Some(&entry.id))?;
-                    results.push(preview_source(ctx,&entry.id,downloaded.directory.path(),&PlacementArgs{copy:true,link:false},true,true)?);
+                    results.push(serde_json::to_value(preview_source(ctx,&entry.id,downloaded.directory.path(),&PlacementArgs{copy:true,link:false},true,true)?)?);
                 } else {
-                    results.push(preview_source(ctx,&entry.id,&expand_home(source),&PlacementArgs{copy:true,link:false},true,true)?);
+                    results.push(serde_json::to_value(preview_source(ctx,&entry.id,&expand_home(source),&PlacementArgs{copy:true,link:false},true,true)?)?);
                 }
             }
             ctx.output(json!({"ok":true,"dryRun":true,"operation":"skill.update","results":results}))
@@ -612,12 +693,11 @@ fn preview(ctx: &ContextOptions, command: &SkillSubcommands) -> anyhow::Result<(
             let mut value=json!({"ok":true,"dryRun":true,"operation":"skill.link","source":source,"linkTarget":source,"path":destination,"blocked":blocked});
             if *distribute {
                 let mut distribution=preview_source(ctx,&id,&source,&PlacementArgs{copy:false,link:false},false,true)?;
-                distribution["targets"].as_array_mut().unwrap().retain(|plan|plan["target"]!="catalog");
-                distribution["operation"] = json!("skill.add");
-                let distribution_blocked=distribution["targets"].as_array().unwrap().iter().any(|plan|plan["blocked"]==true);
-                distribution["blocked"]=json!(distribution_blocked);
-                value["blocked"]=json!(blocked || distribution_blocked);
-                value["distribution"]=distribution;
+                distribution.targets.retain(|plan| !plan.is_catalog_row());
+                distribution.operation="skill.add";
+                distribution.blocked=distribution.targets.iter().any(ImportTarget::blocked);
+                value["blocked"]=json!(blocked || distribution.blocked);
+                value["distribution"]=serde_json::to_value(distribution)?;
             }
             ctx.output(value)
         }

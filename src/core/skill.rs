@@ -1,4 +1,6 @@
+pub(crate) mod batch;
 pub mod deployment;
+pub(crate) mod history;
 pub(crate) mod plan;
 use crate::adapters::grok::{register_skill_path, set_skill_disabled};
 use crate::catalog::store::list_skills;

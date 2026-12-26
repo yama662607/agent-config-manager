@@ -1,9 +1,8 @@
 //! Bulk selection. Marks use catalog names, never filtered row offsets.
 use super::app::App;
 use super::Outcome;
-use crate::adapters::grok::is_skill_path_registered;
+use crate::core::skill::batch::{check_registry, eligible};
 use crate::core::skill::deployment::tracked::Action;
-use crate::paths::{get_agent_mcp_config_path, get_catalog_skills_dir};
 use crate::types::{SkillStatus, TargetName};
 
 impl App {
@@ -36,33 +35,8 @@ impl App {
 
     pub(super) fn candidates(&self, target: TargetName) -> impl Iterator<Item = &SkillStatus> {
         self.skills.iter().filter(move |skill| {
-            self.marked.contains(&skill.name) && Self::eligible(skill, target, self.work.action)
+            self.marked.contains(&skill.name) && eligible(skill, target, self.work.action)
         })
-    }
-
-    // Initial Grok registration exposes the entire catalog, including unmarked skills.
-    pub(super) fn check_registry(&self, target: TargetName) -> anyhow::Result<()> {
-        if !target.spec().uses_config_skill_registry {
-            return Ok(());
-        }
-        let catalog = get_catalog_skills_dir();
-        if !is_skill_path_registered(
-            get_agent_mcp_config_path(&self.project_root, target),
-            &catalog.display().to_string(),
-        )? {
-            // Grok scans the directory, even if a skill is absent from the catalog index.
-            for entry in std::fs::read_dir(catalog)? {
-                let entry = entry?;
-                if entry.path().join("SKILL.md").try_exists()?
-                    && !self
-                        .marked
-                        .contains(entry.file_name().to_string_lossy().as_ref())
-                {
-                    anyhow::bail!("初回登録でカタログ全体が有効になるため、部分配布できません。");
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn mark_destinations(&mut self, targets: &[TargetName]) {
@@ -79,7 +53,7 @@ impl App {
                 continue;
             }
             if let Err(error) = if self.work.action == Action::Add {
-                self.check_registry(target)
+                check_registry(&self.project_root, &self.marked, target)
             } else {
                 Ok(())
             } {

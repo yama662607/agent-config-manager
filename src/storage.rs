@@ -136,12 +136,15 @@ fn merge_table(old: &mut toml_edit::Table, new: &toml_edit::Table, before: &Valu
     }
 }
 
+pub(crate) fn lock_value(path: &Path) -> anyhow::Result<FileLock> {
+    FileLock::acquire(&lock_path(&canonical_destination(path)))
+}
+
 pub fn update_value<T>(
     path: &Path,
     update: impl FnOnce(&mut Value) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let resolved = canonical_destination(path);
-    let _lock = FileLock::acquire(&lock_path(&resolved))?;
+    let _lock = lock_value(path)?;
     let mut value = read_value(path)?;
     let before = value.clone();
     let result = update(&mut value)?;

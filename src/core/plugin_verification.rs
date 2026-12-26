@@ -8,7 +8,7 @@ use super::process::{run_bounded, Limits};
 use super::redact::redact_text;
 use crate::paths::{
     expand_home, format_home_path, get_catalog_dir, get_catalog_plugin_dir, is_home_scope,
-    read_acm_config,
+    AcmConfig,
 };
 
 use crate::types::TargetName;
@@ -28,18 +28,8 @@ pub fn provider_executable(target: TargetName) -> anyhow::Result<PathBuf> {
         }
         return Ok(expand_home(&path.to_string_lossy()));
     }
-    let config = read_acm_config()?;
-    if let Some(commands) = config.get("provider_commands") {
-        let commands = commands
-            .as_table()
-            .context("provider_commands must be a table")?;
-        if let Some(path) = commands.get(target.provider().as_str()) {
-            let path = path
-                .as_str()
-                .filter(|p| !p.is_empty())
-                .context("provider_commands values must be nonempty executable paths")?;
-            return Ok(expand_home(path));
-        }
+    if let Some(path) = AcmConfig(&crate::paths::read_acm_config()?).provider_command(target)? {
+        return Ok(path);
     }
     Ok(PathBuf::from(target.spec().default_executable))
 }

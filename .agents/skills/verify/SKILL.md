@@ -20,7 +20,7 @@ Use `tests/common/mod.rs` and its `Fixture` for CLI mutations. Use fake provider
 | Changed area | Evidence to collect |
 | --- | --- |
 | CLI or profiles | Check stdout as one JSON document, stderr, exit code, per-target successes and retries. Cover a profile and a built-in pointing at separate homes. |
-| Catalog or provider writes | Compare the destination, symlinks, comments and unknown fields before and after. Try malformed metadata before replacing an existing payload. Check that reads and dry runs leave no catalog or lock files. |
+| Catalog or provider writes | Compare the destination, symlinks, comments and unknown fields before and after. Try malformed metadata before replacing an existing payload. Include valid TOML of the wrong type, such as an unquoted date in a path field. Check the effective destination after parsing. Check that reads and dry runs leave no catalog or lock files. |
 | Skills or plugins | Compare the preview to the resulting files. Exercise local edits, incomplete activation, unknown provider state and a repeat operation where relevant. |
 | TUI | Exercise key or mouse input using a test terminal. Assert rendered state and the resulting files, including cancellation or partial failure. |
 | Distribution or scripts | Check the staged executable, package contents and launcher failure status. Exercise an invalid invocation and confirm a nonzero exit propagates. For ignore changes, check both root and nested settings with `git check-ignore --no-index`. |

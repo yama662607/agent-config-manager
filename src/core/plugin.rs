@@ -571,6 +571,42 @@ fn plugin_install_unlocked(
     get_plugin_status(root, id, targets)
 }
 
+pub(crate) fn plugin_remove_with_options(
+    root: &Path,
+    id: &str,
+    targets: &[TargetName],
+    keep_skills: bool,
+    completed: &mut Vec<super::operations::Envelope>,
+) -> anyhow::Result<()> {
+    if keep_skills {
+        let plugin = get_plugin_status(root, id, targets)?;
+        for &target in &plugin.targets {
+            crate::core::plugin_verification::validate_provider_paths(target, "plugin")?;
+        }
+        let temp = tempfile::tempdir()?;
+        assemble_plugin(id, &temp.path().join("plugin"))?;
+        for skill in plugin.skills {
+            let source = temp.path().join("plugin/skills").join(&skill);
+            if !get_catalog_skill_dir(&skill).is_dir()
+                || std::fs::symlink_metadata(get_catalog_skill_dir(&skill))?
+                    .file_type()
+                    .is_symlink()
+            {
+                crate::core::skill_source::import_skill(&source, Some(&skill), true)?;
+            }
+            let (report, _) = super::operations::collect_targets(
+                "plugin.keep-skills",
+                &skill,
+                targets,
+                |target| super::skill::skill_add(root, &skill, &[target], None),
+            )?;
+            completed.push(report);
+        }
+    }
+
+    plugin_remove(root, id, targets)
+}
+
 pub fn plugin_remove(root: &Path, id: &str, targets: &[TargetName]) -> anyhow::Result<()> {
     validate_plugin_id(id)?;
     validate_scope(root, targets)?;

@@ -44,22 +44,7 @@ pub fn run(ctx: &ContextOptions, args: PluginArgs) -> anyhow::Result<()> {
                 return ctx.done(format!("Removed catalog plugin {id}"));
             }
             let root = ctx.plugin_root()?;
-            if keep_skills {
-                let plugin = get_plugin_status(&root, &id, &ctx.targets)?;
-                for &target in &plugin.targets {
-                    crate::core::plugin_verification::validate_provider_paths(target, "plugin")?;
-                }
-                let temp = tempfile::tempdir()?;
-                assemble_plugin(&id, &temp.path().join("plugin"))?;
-                for skill in plugin.skills {
-                    let source = temp.path().join("plugin/skills").join(&skill);
-                    if !get_catalog_skill_dir(&skill).is_dir() || std::fs::symlink_metadata(get_catalog_skill_dir(&skill))?.file_type().is_symlink() {
-                        crate::core::skill_source::import_skill(&source, Some(&skill), true)?;
-                    }
-                    ctx.for_targets("plugin.keep-skills",&skill,|target|crate::core::skill::skill_add(&root, &skill, &[target], None))?;
-                }
-            }
-            plugin_remove(&root, &id, &ctx.targets)?;
+            plugin_remove_with_options(&root,&id,&ctx.targets,keep_skills,&mut ctx.outcomes.borrow_mut())?;
             ctx.completed_targets("plugin.remove",&id)?;
             ctx.done(format!("Uninstalled plugin {id}"))
         }

@@ -7,9 +7,7 @@ use crate::catalog::store::list_skills;
 use crate::core::placement::{default_placement_mode, inspect_skill_placement, SkillPlacementMode};
 use crate::core::validate::validate_skill_name;
 use crate::error::ErrorCode;
-use crate::paths::{
-    get_agent_skills_dir, get_catalog_skill_dir, get_catalog_skills_dir, get_skill_path, home_dir,
-};
+use crate::paths::{get_agent_skills_dir, get_catalog_skill_dir, get_catalog_skills_dir, home_dir};
 use crate::types::{
     ResourceSource, SkillPlacementState, SkillStatus, SkillWorkspaceStatus, TargetName,
 };
@@ -571,12 +569,15 @@ pub fn skill_rename<P: AsRef<Path>>(
     validate_skill_name(old_name)?;
     validate_skill_name(new_name)?;
     let root = project_root.as_ref();
-    let old_cat = get_catalog_skill_dir(old_name);
-    let new_cat = get_catalog_skill_dir(new_name);
     let _lock = FileLock::acquire(&get_catalog_skills_dir().join(".rename.lock"))?;
+    let Rename {
+        from: old_cat,
+        to: new_cat,
+        blocked,
+    } = Rename::catalog(old_name, new_name);
     fs::symlink_metadata(&old_cat)
         .context(ErrorCode::NotFound.says("Skill does not exist in catalog"))?;
-    if fs::symlink_metadata(&new_cat).is_ok() {
+    if blocked {
         anyhow::bail!("Skill {new_name} already exists in catalog");
     }
     let source = new_source_path
@@ -595,9 +596,12 @@ pub fn skill_rename<P: AsRef<Path>>(
     let mut placements = Vec::new();
     let mut grok = Vec::new();
     for &target in targets {
-        let old = get_skill_path(root, target, old_name);
-        let new = get_skill_path(root, target, new_name);
-        if fs::symlink_metadata(&new).is_ok() {
+        let Rename {
+            from: old,
+            to: new,
+            blocked,
+        } = Rename::provider(root, target, old_name, new_name);
+        if blocked {
             anyhow::bail!("Destination exists: {}", new.display());
         }
         if let Ok(meta) = fs::symlink_metadata(&old) {

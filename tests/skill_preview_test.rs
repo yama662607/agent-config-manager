@@ -267,3 +267,67 @@ fn preview_backup_flag_matches_new_repeated_and_changed_copies() {
         assert_eq!(count(), before + usize::from(expected));
     }
 }
+
+#[test]
+fn rename_preview_and_locked_commit_agree_on_provider_conflicts() {
+    let f = Fixture::new();
+    let source = f.skill("probe");
+    f.ok(&[
+        "skill",
+        "import",
+        source.to_str().unwrap(),
+        "-t",
+        "codex",
+        "--copy",
+    ]);
+    let other = f.file("project/.codex/skills/taken/SKILL.md", "preserved");
+    let args = ["skill", "rename", "probe", "taken", "-t", "codex"];
+    let mut preview = args.to_vec();
+    preview.push("--dry-run");
+    let data = f.json(&preview);
+    assert_eq!(data["blocked"], true);
+    assert_eq!(data["changes"][0]["blocked"], false);
+    assert_eq!(data["changes"][1]["blocked"], true);
+    assert_eq!(
+        data["changes"][1]["to"],
+        other
+            .parent()
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    assert!(f.fail(&args).contains("Destination exists"));
+    assert_eq!(fs::read_to_string(&other).unwrap(), "preserved");
+    assert!(f.catalog.join("skills/probe/SKILL.md").is_file());
+    fs::remove_file(&other).unwrap();
+    fs::remove_dir(other.parent().unwrap()).unwrap();
+    assert_eq!(f.json(&preview)["blocked"], false);
+    f.ok(&args);
+    assert!(other.is_file());
+    assert!(f.catalog.join("skills/taken/SKILL.md").is_file());
+}
+
+#[test]
+fn catalog_update_skip_reason_is_shared_by_preview_and_execution() {
+    let f = Fixture::new();
+    let source = f.skill("probe");
+    f.ok(&["-g", "skill", "import", source.to_str().unwrap()]);
+    f.ok(&["-g", "skill", "meta", "probe", "--forked"]);
+    let manifest = f.catalog.join("skills/probe/SKILL.md");
+    let before = fs::read_to_string(&manifest).unwrap();
+    let after = before.replace("# Guide", "# Updated guide");
+    assert_ne!(before, after);
+    fs::write(source.join("SKILL.md"), &after).unwrap();
+    let args = ["-g", "skill", "update", "probe"];
+    let mut preview = args.to_vec();
+    preview.push("--dry-run");
+    assert_eq!(f.json(&preview)["results"][0]["state"], "forked");
+    assert_eq!(f.json(&args)[0]["state"], "forked");
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), before);
+    let mut forced = args.to_vec();
+    forced.push("--force");
+    f.ok(&forced);
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), after);
+}

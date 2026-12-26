@@ -1,7 +1,5 @@
-use crate::adapters::{
-    add_mcp_to_config, get_mcp_servers, infer_package, remove_mcp_from_config, sanitize_server_key,
-    set_mcp_enabled, validate_recipe,
-};
+pub(crate) mod mutation;
+use crate::adapters::{get_mcp_servers, infer_package, sanitize_server_key, validate_recipe};
 use crate::catalog::store::{add_mcp, get_mcp, list_mcps};
 use crate::error::ErrorCode;
 use crate::paths::{get_agent_mcp_config_path, warn_unsupported_scope};
@@ -10,6 +8,7 @@ use crate::types::{
     TargetName, TransportType,
 };
 use anyhow::{bail, Context};
+use mutation::Mutation;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -277,7 +276,7 @@ pub fn mcp_add<P: AsRef<Path>>(
         get_mcp_servers(target, get_agent_mcp_config_path(root, target))?;
     }
     for &target in targets {
-        add_mcp_to_config(target, get_agent_mcp_config_path(root, target), id, &recipe)?;
+        Mutation::Add(&recipe).apply(target, &get_agent_mcp_config_path(root, target), id)?;
     }
     Ok(())
 }
@@ -310,7 +309,7 @@ pub fn mcp_remove<P: AsRef<Path>>(
     for &target in targets {
         let native = find_native_server(root.as_ref(), target, &catalog, name)?;
         if let Some((key, _)) = native.found {
-            remove_mcp_from_config(target, native.path, &key)?;
+            Mutation::Remove.apply(target, &native.path, &key)?;
         }
     }
     Ok(())
@@ -396,13 +395,23 @@ fn enable(root: &Path, name: &str, targets: &[TargetName], lookup: Lookup) -> an
     let mut changed = false;
     for &target in targets {
         let native = find_native_server(root, target, &entries, name)?;
-        if let Some((key, _)) = native.found {
-            set_mcp_enabled(target, native.path, &key, true)?;
-            changed = true;
-        } else if let Some(entry) = entries.iter().find(|e| {
-            e.id == name || (matches!(lookup, Lookup::Cli) && sanitize_server_key(&e.id) == name)
-        }) {
-            add_mcp_to_config(target, native.path, name, &entry.recipe)?;
+        let (key, server) = native
+            .found
+            .as_ref()
+            .map_or((name, None), |(key, info)| (key.as_str(), Some(info)));
+        let fallback = if server.is_some() {
+            None
+        } else {
+            entries
+                .iter()
+                .find(|e| {
+                    e.id == name
+                        || (matches!(lookup, Lookup::Cli) && sanitize_server_key(&e.id) == name)
+                })
+                .map(|e| &e.recipe)
+        };
+        if let Some(change) = Mutation::enable(server, fallback) {
+            change.apply(target, &native.path, key)?;
             changed = true;
         }
     }
@@ -421,8 +430,8 @@ pub fn mcp_disable<P: AsRef<Path>>(
     let mut found = false;
     for &target in targets {
         let native = find_native_server(root.as_ref(), target, &entries, name)?;
-        if let Some((key, _)) = native.found {
-            set_mcp_enabled(target, native.path, &key, false)?;
+        if let Some((key, server)) = native.found {
+            Mutation::Toggle(&server, false).apply(target, &native.path, &key)?;
             found = true;
         }
     }
@@ -489,7 +498,7 @@ pub fn mcp_update(
     }
     let mut updates = crate::core::operations::McpUpdates::default();
     for (target, path, key, observed, recipe, name) in candidates {
-        let result = crate::adapters::replace_mcp_recipe(target, &path, &key, &observed, &recipe);
+        let result = Mutation::Replace(&observed, &recipe).apply(target, &path, &key);
         updates.push(target, &name, result);
     }
     updates.finish()

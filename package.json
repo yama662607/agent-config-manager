@@ -22,9 +22,9 @@
   },
   "scripts": {
     "build": "node scripts/build-native.mjs",
-    "check": "cargo fmt --all --check && cargo clippy --all-targets --locked -- -D warnings",
-    "test": "cargo test --locked",
-    "dev": "cargo run --bin acm --",
+    "check": "bash scripts/verify.sh check",
+    "test": "bash scripts/verify.sh test",
+    "dev": "bash scripts/dev.sh run",
     "prepare:native": "node scripts/prepare-native.mjs",
     "prepack": "node scripts/check-package.mjs",
     "test:smoke": "node scripts/package-smoke.mjs",

@@ -29,14 +29,13 @@ MCP and skill mutations support explicit read-only previews. Native CLI executab
 ## Release preparation
 
 ```sh
-just check
-just test-smoke
+scripts/verify.sh
 cargo package --allow-dirty --no-verify
 ```
 
-`just build` remaps build paths so published binaries do not embed the build user's home directory. Staging rejects a binary that still contains that path.
+`scripts/dev.sh build` remaps build paths so published binaries do not embed the build user's home directory. Staging rejects a binary that still contains that path.
 
-`just test-smoke` builds the host release binary, stages it under `native/<platform>/`, verifies its version/checksum, runs `npm pack`, extracts that archive, and invokes its launcher with an isolated home. It also verifies propagation of a failing native exit status. Host-only packages are useful for local verification and should not be published as the full release.
+`scripts/verify.sh smoke` builds the host release binary, stages it under `native/<platform>/`, verifies its version/checksum, runs `npm pack`, extracts that archive, and invokes its launcher with an isolated home. It also verifies propagation of a failing native exit status. Host-only packages are useful for local verification and should not be published as the full release.
 
 `.github/workflows/release.yml` builds six native platforms on their corresponding [GitHub-hosted runners](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). Linux uses musl binaries. Each artifact includes a platform/version/target/checksum manifest. The packaging job requires all six, creates native archives plus the combined npm tarball, and writes `SHA256SUMS`.
 

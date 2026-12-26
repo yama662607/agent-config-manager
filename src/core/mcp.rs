@@ -125,12 +125,27 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
     targets: &[TargetName],
 ) -> anyhow::Result<McpWorkspaceStatus> {
     let root = project_root.as_ref();
-    let catalog = list_mcps()?;
+    let native = native_servers(root, targets, &list_mcps()?)?;
+    let inventory = super::plugin::Inventory::read()?;
+    Ok(with_plugins(
+        root,
+        targets,
+        native,
+        &inventory,
+        &inventory.status(root, targets),
+    ))
+}
+
+pub(super) fn native_servers(
+    root: &Path,
+    targets: &[TargetName],
+    catalog: &[McpCatalogEntry],
+) -> anyhow::Result<HashMap<String, McpStatus>> {
     let mut server_map: HashMap<String, McpStatus> = HashMap::new();
     for &target in targets {
         for (name, info) in get_mcp_servers(target, get_agent_mcp_config_path(root, target))? {
             let recipe = info.recipe.unwrap_or_default();
-            let found = match_entry(&catalog, &name, &recipe);
+            let found = match_entry(catalog, &name, &recipe);
             let state = if !info.enabled {
                 McpState::Disabled
             } else if let Some(entry) = found {
@@ -164,15 +179,20 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
             entry.deployed.insert(target, recipe);
         }
     }
-    for plugin in crate::core::plugin::get_plugin_workspace_status(root, targets)?.plugins {
-        let source = crate::paths::get_catalog_plugin_dir(&plugin.id);
-        if !source.is_dir() {
-            continue;
-        }
-        let info = crate::core::plugin::parse_plugin_dir(source)?;
-        for (name, recipe) in info.mcp_servers {
-            if let Some(server) = server_map.get_mut(&name) {
-                if server.source == ResourceSource::Inline && recipes_match(&server.recipe, &recipe)
+    Ok(server_map)
+}
+
+pub(super) fn with_plugins(
+    root: &Path,
+    targets: &[TargetName],
+    mut server_map: HashMap<String, McpStatus>,
+    inventory: &super::plugin::Inventory,
+    plugins: &crate::types::PluginWorkspaceStatus,
+) -> McpWorkspaceStatus {
+    for (plugin, servers) in inventory.servers(plugins) {
+        for (name, recipe) in servers {
+            if let Some(server) = server_map.get_mut(name) {
+                if server.source == ResourceSource::Inline && recipes_match(&server.recipe, recipe)
                 {
                     server.source = ResourceSource::Plugin;
                     server.plugin = Some(plugin.id.clone());
@@ -216,12 +236,12 @@ pub fn get_mcp_workspace_status<P: AsRef<Path>>(
         }
     }
     servers.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(McpWorkspaceStatus {
+    McpWorkspaceStatus {
         project_root: root.display().to_string(),
         total_count: servers.len(),
         enabled_count: servers.iter().filter(|s| s.enabled).count(),
         servers,
-    })
+    }
 }
 
 pub fn package_recipe(id: &str) -> McpRecipe {

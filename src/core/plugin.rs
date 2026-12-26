@@ -184,108 +184,140 @@ pub fn get_plugin_status(
     id: &str,
     targets: &[TargetName],
 ) -> anyhow::Result<PluginStatus> {
-    let metadata = load_plugin_metadata(id)?;
-    plugin_status(root, id, targets, &metadata)
+    Ok(Definition::read(id, load_plugin_metadata(id)?)?.status(root, targets))
 }
 
-fn plugin_status(
-    root: &Path,
-    id: &str,
-    targets: &[TargetName],
-    metadata: &PluginMetadata,
-) -> anyhow::Result<PluginStatus> {
-    validate_plugin_id(id)?;
+struct Definition {
+    id: String,
+    metadata: PluginMetadata,
+    info: Option<ParsedPluginInfo>,
+}
 
-    let dir = get_catalog_plugin_dir(id);
-    let info = if dir.is_dir() {
-        Some(parse_plugin_dir(&dir)?)
-    } else {
-        None
-    };
-    let mut placement = HashMap::new();
-    let mut installed = Vec::new();
-    let mut enabled = false;
-    for &target in targets {
-        let key = installation_key(root, target);
-        let state = if info.is_none() {
-            PluginPlacementState::Broken
-        } else if metadata.recorded(root, target, &key) {
-            installed.push(target);
-            let installation = metadata.installation(&key);
-            if installation.and_then(|i| i.enabled) == Some(false) {
-                PluginPlacementState::Disabled
-            } else {
-                enabled |= installation
-                    .is_none_or(|i| i.recorded_enabled() && i.activation_pending != Some(true));
-                PluginPlacementState::NativeLinked
-            }
-        } else {
-            PluginPlacementState::Missing
-        };
-        placement.insert(target, state);
+impl Definition {
+    fn read(id: &str, metadata: PluginMetadata) -> anyhow::Result<Self> {
+        validate_plugin_id(id)?;
+        let dir = get_catalog_plugin_dir(id);
+        let info = dir.is_dir().then(|| parse_plugin_dir(dir)).transpose()?;
+        Ok(Self {
+            id: id.to_owned(),
+            metadata,
+            info,
+        })
     }
-    let mut skills = info.as_ref().map(|i| i.skills.clone()).unwrap_or_default();
-    if let Some(legacy) = metadata.source.skills.as_ref().and_then(Value::as_array) {
-        for id in legacy.iter().filter_map(Value::as_str) {
-            if !skills.iter().any(|s| s == id) {
-                skills.push(id.to_owned());
+
+    fn status(&self, root: &Path, targets: &[TargetName]) -> PluginStatus {
+        let Self { id, metadata, info } = self;
+        let dir = get_catalog_plugin_dir(id);
+        let mut placement = HashMap::new();
+        let mut installed = Vec::new();
+        let mut enabled = false;
+        for &target in targets {
+            let key = installation_key(root, target);
+            let state = if info.is_none() {
+                PluginPlacementState::Broken
+            } else if metadata.recorded(root, target, &key) {
+                installed.push(target);
+                let installation = metadata.installation(&key);
+                if installation.and_then(|i| i.enabled) == Some(false) {
+                    PluginPlacementState::Disabled
+                } else {
+                    enabled |= installation
+                        .is_none_or(|i| i.recorded_enabled() && i.activation_pending != Some(true));
+                    PluginPlacementState::NativeLinked
+                }
+            } else {
+                PluginPlacementState::Missing
+            };
+            placement.insert(target, state);
+        }
+        let mut skills = info.as_ref().map(|i| i.skills.clone()).unwrap_or_default();
+        if let Some(legacy) = metadata.source.skills.as_ref().and_then(Value::as_array) {
+            for id in legacy.iter().filter_map(Value::as_str) {
+                if !skills.iter().any(|s| s == id) {
+                    skills.push(id.to_owned());
+                }
             }
         }
+        PluginStatus {
+            id: id.clone(),
+            name: info
+                .as_ref()
+                .map(|i| i.name.clone())
+                .unwrap_or_else(|| id.clone()),
+            description: info
+                .as_ref()
+                .map(|i| i.description.clone())
+                .unwrap_or_default(),
+            version: info.as_ref().map(|i| i.version.clone()).unwrap_or_default(),
+            enabled,
+            targets: installed,
+            placement,
+            skills,
+            mcp_servers: info
+                .as_ref()
+                .map(|i| i.mcp_servers.keys().cloned().collect())
+                .unwrap_or_default(),
+            source_path: metadata
+                .source
+                .source_path
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format_home_path(&dir)),
+        }
     }
-    Ok(PluginStatus {
-        id: id.into(),
-        name: info
-            .as_ref()
-            .map(|i| i.name.clone())
-            .unwrap_or_else(|| id.into()),
-        description: info
-            .as_ref()
-            .map(|i| i.description.clone())
-            .unwrap_or_default(),
-        version: info.as_ref().map(|i| i.version.clone()).unwrap_or_default(),
-        enabled,
-        targets: installed,
-        placement,
-        skills,
-        mcp_servers: info
-            .as_ref()
-            .map(|i| i.mcp_servers.keys().cloned().collect())
-            .unwrap_or_default(),
-        source_path: metadata
-            .source
-            .source_path
-            .as_ref()
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| format_home_path(&dir)),
-    })
+}
+
+/// Parsed once per refresh. The same definitions may be installed for different
+/// targets in the project and at home.
+pub(super) struct Inventory(Vec<Definition>);
+
+impl Inventory {
+    pub fn read() -> anyhow::Result<Self> {
+        let metadata = read_value(&metadata_path())?;
+        let mut definitions = Vec::new();
+        for id in catalog::plugin_ids(&metadata)? {
+            let entry = metadata
+                .get("plugins")
+                .and_then(|v| v.get(&id))
+                .map(PluginMetadata::parse)
+                .transpose()?
+                .unwrap_or_default();
+            definitions.push(Definition::read(&id, entry)?);
+        }
+        Ok(Self(definitions))
+    }
+
+    pub fn status(&self, root: &Path, targets: &[TargetName]) -> PluginWorkspaceStatus {
+        let plugins: Vec<_> = self
+            .0
+            .iter()
+            .map(|entry| entry.status(root, targets))
+            .collect();
+        PluginWorkspaceStatus {
+            project_root: root.display().to_string(),
+            total_count: plugins.len(),
+            enabled_count: plugins.iter().filter(|p| p.enabled).count(),
+            plugins,
+        }
+    }
+
+    pub fn servers<'a>(
+        &'a self,
+        workspace: &'a PluginWorkspaceStatus,
+    ) -> impl Iterator<Item = (&'a PluginStatus, &'a HashMap<String, McpRecipe>)> {
+        self.0
+            .iter()
+            .zip(&workspace.plugins)
+            .filter_map(|(entry, status)| {
+                entry.info.as_ref().map(|info| (status, &info.mcp_servers))
+            })
+    }
 }
 
 pub fn get_plugin_workspace_status(
     root: &Path,
     targets: &[TargetName],
 ) -> anyhow::Result<PluginWorkspaceStatus> {
-    let metadata = read_value(&metadata_path())?;
-    let plugins: Vec<_> = catalog_plugin_ids()?
-        .iter()
-        .map(|id| {
-            plugin_status(
-                root,
-                id,
-                targets,
-                &metadata
-                    .get("plugins")
-                    .and_then(|v| v.get(id))
-                    .map(PluginMetadata::parse)
-                    .transpose()?
-                    .unwrap_or_default(),
-            )
-        })
-        .collect::<anyhow::Result<_>>()?;
-    Ok(PluginWorkspaceStatus {
-        project_root: root.display().to_string(),
-        total_count: plugins.len(),
-        enabled_count: plugins.iter().filter(|p| p.enabled).count(),
-        plugins,
-    })
+    Ok(Inventory::read()?.status(root, targets))
 }

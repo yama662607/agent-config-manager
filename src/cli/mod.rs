@@ -313,13 +313,16 @@ fn status(ctx: &ContextOptions, verify: bool) -> anyhow::Result<()> {
         if verify {
             bail!("Native verification requires a provider scope");
         }
-        return ctx.output(json!({"catalog": get_catalog_dir(), "mcps": crate::catalog::store::list_mcps()?, "skills": crate::catalog::store::list_skills()?, "plugins": crate::core::plugin::catalog_plugin_ids()?}));
+        let (mcps, skills) = crate::catalog::store::catalog_lists()?;
+        return ctx.output(json!({"catalog": get_catalog_dir(), "mcps":mcps, "skills":skills, "plugins": crate::core::plugin::catalog_plugin_ids()?}));
     }
     let root = ctx.root()?;
-    let mut value = json!({"projectRoot": root, "mcps": crate::core::mcp::get_mcp_workspace_status(&root, &ctx.targets)?, "skills": crate::core::skill::get_skill_workspace_status(&root, &ctx.targets)?, "plugins": crate::core::plugin::get_plugin_workspace_status(&ctx.plugin_root()?, &ctx.targets)?});
+    let plugin_root = ctx.plugin_root()?;
+    let workspace = crate::core::workspace::read(&root, &ctx.targets, &plugin_root);
+    let mut value = json!({"projectRoot": root, "mcps": workspace.mcps?, "skills": workspace.skills?, "plugins": workspace.plugins?});
     if verify {
         value["verification"] = crate::core::plugin_verification::verify_plugins(
-            &ctx.plugin_root()?,
+            &plugin_root,
             &[],
             &ctx.targets,
             false,

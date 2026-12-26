@@ -279,3 +279,26 @@ fn keep_skills_reports_completed_deployment_when_uninstall_fails() {
     assert!(f.home.join(".codex/skills/alpha/scripts/run.sh").is_file());
     assert_eq!(fs::read(&metadata).unwrap(), before);
 }
+
+#[test]
+fn status_shares_definitions_but_resolves_the_two_scopes_independently() {
+    let f = Fixture::new();
+    f.file(
+        "catalog/plugins/tools/plugin.json",
+        r#"{"name":"tools","mcpServers":{"demo":{"command":"echo"}}}"#,
+    );
+    f.file(
+        "catalog/plugins-metadata.toml",
+        "[plugins.tools]\ninstalledFor = ['claude']\n",
+    );
+    let default = f.json(&["status", "-t", "claude"]);
+    let project = f.json(&["status", "--project", "-t", "claude"]);
+    let home = f.json(&["status", "--home", "-t", "claude"]);
+    assert_eq!(default["mcps"], project["mcps"]);
+    assert_eq!(default["plugins"], home["plugins"]);
+    assert_eq!(project["plugins"]["enabledCount"], 0);
+    assert_eq!(project["mcps"]["totalCount"], 0);
+    assert_eq!(home["plugins"]["enabledCount"], 1);
+    assert_eq!(home["mcps"]["servers"][0]["name"], "tools:demo");
+    assert_eq!(home["mcps"]["servers"][0]["recipe"]["command"], "echo");
+}

@@ -39,8 +39,14 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
     project_root: P,
     targets: &[TargetName],
 ) -> anyhow::Result<SkillWorkspaceStatus> {
-    let root = project_root.as_ref();
-    let catalog_entries = list_skills()?;
+    workspace_status(project_root.as_ref(), targets, &list_skills()?)
+}
+
+pub(super) fn workspace_status(
+    root: &Path,
+    targets: &[TargetName],
+    catalog_entries: &[crate::types::SkillCatalogEntry],
+) -> anyhow::Result<SkillWorkspaceStatus> {
     let catalog_skills: HashSet<String> = catalog_entries.iter().map(|s| s.id.clone()).collect();
 
     let mut skill_map: HashMap<String, SkillStatus> = HashMap::new();
@@ -50,7 +56,7 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
         skill_map.insert(
             cat.id.clone(),
             SkillStatus {
-                name: cat.id,
+                name: cat.id.clone(),
                 enabled: false,
                 targets: Vec::new(),
                 source: ResourceSource::Catalog,

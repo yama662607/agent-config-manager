@@ -7,6 +7,7 @@ pub mod placement;
 pub mod plugin;
 pub mod plugin_verification;
 pub mod process;
+pub mod provider_command;
 pub mod publish;
 pub mod redact;
 pub mod skill;

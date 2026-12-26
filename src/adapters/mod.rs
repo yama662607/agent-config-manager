@@ -254,7 +254,7 @@ pub fn get_mcp_servers<P: AsRef<Path>>(
 /// Check whether the native CLI can mutate the resolved user MCP file.
 pub fn validate_mcp_mutation_target(target: TargetName, path: &Path) -> anyhow::Result<()> {
     if backend(target, path) == Backend::ClaudeCli {
-        crate::core::plugin_verification::validate_provider_paths(target, "mcp")?;
+        crate::core::provider_command::validate_provider_paths(target, "mcp")?;
     }
     Ok(())
 }

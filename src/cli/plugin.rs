@@ -54,7 +54,7 @@ pub fn run(ctx: &ContextOptions, args: PluginArgs) -> anyhow::Result<()> {
             let compatibility = ids.iter().map(|id| crate::core::plugin_verification::compatibility_report(id, &ctx.targets)).collect::<anyhow::Result<Vec<_>>>()?;
             if !assemble_only && !ctx.catalog {
                 for &target in &ctx.targets {
-                    crate::core::plugin_verification::validate_provider_paths(target, "plugin")?;
+                    crate::core::provider_command::validate_provider_paths(target, "plugin")?;
                 }
             }
             if dry_run { return ctx.output(json!({"dryRun": true, "plugins": ids, "marketplace": get_catalog_dir().join("marketplace"),"compatibility":compatibility})); }

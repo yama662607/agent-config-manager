@@ -1063,6 +1063,25 @@ fn skill_batch_diff_update_removal_and_durable_undo() {
     assert!(result_text(&mut app).contains("失敗"));
     assert_eq!(fs::read_to_string(&copy).unwrap(), "manually changed");
     assert!(!fixture.project.join(".claude/skills/alpha").exists());
+
+    // Only the failed receipt remains pending after restarting the application.
+    write(&copy, &original);
+    let mut restarted = App::new(
+        fixture.project.clone(),
+        vec![TargetName::Claude, TargetName::Codex],
+    );
+    press(&mut restarted, 'z');
+    press(&mut restarted, 'y');
+    let results = result_text(&mut restarted);
+    assert!(
+        results.contains("alpha  codex  取り消しました"),
+        "{results}"
+    );
+    assert!(
+        !results.contains("失敗") && !results.contains("beta") && !results.contains("claude"),
+        "{results}"
+    );
+    assert!(!copy.exists());
 }
 
 #[test]
@@ -1445,4 +1464,53 @@ fn direct_tab_selection_highlights_the_first_configured_server() {
     let text = screen(&mut app, 90, 20);
     assert!(text.contains("demo"));
     assert!(text.contains("› "));
+}
+
+#[test]
+fn changed_history_blocks_undo_before_any_destination_is_touched() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    let _env = IsolatedEnvironment::new(&f);
+    let mut app = batch_fixture(&f, vec![TargetName::Codex]);
+    mark_two(&mut app);
+    enter(&mut app);
+    press(&mut app, 'a');
+    enter(&mut app);
+    press(&mut app, 'y');
+    enter(&mut app);
+    press(&mut app, 'z');
+    let path = agent_config_manager::paths::get_tui_history_path();
+    let mut history = json_file(&path);
+    let root = f.project.canonicalize().unwrap();
+    history[root.to_str().unwrap()][0]["time"] = serde_json::json!("a newer operation");
+    let changed = history.to_string();
+    write(&path, &changed);
+    press(&mut app, 'y');
+    assert!(result_text(&mut app).contains("履歴が変更されました"));
+    assert_eq!(fs::read_to_string(path).unwrap(), changed);
+    for name in ["alpha", "beta"] {
+        assert!(f
+            .project
+            .join(".codex/skills")
+            .join(name)
+            .join("SKILL.md")
+            .is_file());
+    }
+}
+
+#[test]
+fn saving_a_set_refuses_a_name_taken_while_the_dialog_is_open() {
+    let _guard = TUI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let f = Fixture::new();
+    let _env = IsolatedEnvironment::new(&f);
+    let mut app = batch_fixture(&f, vec![TargetName::Codex]);
+    mark_two(&mut app);
+    press(&mut app, 's');
+    press(&mut app, 'a');
+    let path = agent_config_manager::paths::get_tui_state_path();
+    let changed = r#"{"sets":{"a":["gamma"]},"other":true}"#;
+    write(&path, changed);
+    enter(&mut app);
+    assert!(result_text(&mut app).contains("セットが変更されました"));
+    assert_eq!(fs::read_to_string(path).unwrap(), changed);
 }

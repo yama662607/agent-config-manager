@@ -4,6 +4,7 @@ use crate::catalog::store::*;
 use crate::core::placement::SkillPlacementMode;
 use crate::core::skill::*;
 use crate::core::skill_source::*;
+use crate::error::ErrorCode;
 use crate::storage::{object_at, update_value};
 use crate::types::{IssueSeverity, ResourceSource};
 use std::fs;
@@ -88,8 +89,8 @@ pub fn run(ctx: &ContextOptions, args: SkillArgs) -> anyhow::Result<()> {
         }
         SkillSubcommands::Show { id } => {
             if ctx.catalog {
-                let (entry, content) =
-                    get_skill_with_content(&id)?.context("Skill not found in catalog")?;
+                let (entry, content) = get_skill_with_content(&id)?
+                    .context(ErrorCode::NotFound.says("Skill not found in catalog"))?;
                 ctx.output(
                     json!({"skill": entry, "content": content, "metadata": skill_metadata(&id)?}),
                 )
@@ -99,7 +100,7 @@ pub fn run(ctx: &ContextOptions, args: SkillArgs) -> anyhow::Result<()> {
                     .skills
                     .into_iter()
                     .find(|s| s.name == id)
-                    .context("Skill not found")?;
+                    .context(ErrorCode::NotFound.says("Skill not found"))?;
                 let file = ctx
                     .targets
                     .iter()
@@ -312,7 +313,7 @@ pub fn run(ctx: &ContextOptions, args: SkillArgs) -> anyhow::Result<()> {
         SkillSubcommands::Remove { id } => {
             if ctx.catalog {
                 if !remove_skill(&id)? {
-                    bail!("Skill {id} not found in catalog");
+                    bail!(ErrorCode::NotFound.says(format!("Skill {id} not found in catalog")));
                 }
                 update_value(&get_skills_metadata_path(), |v| {
                     object_at(v, "skills")?.remove(&id);

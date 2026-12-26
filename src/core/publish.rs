@@ -1,5 +1,6 @@
 use crate::catalog::store::get_mcp;
 use crate::core::placement::{copy_dir_recursive, remove_path, replace_directory};
+use crate::error::ErrorCode;
 use crate::paths::{get_catalog_dir, get_catalog_skill_dir};
 use crate::storage::{atomic_write, validate_id};
 use anyhow::{bail, Context};
@@ -135,7 +136,7 @@ pub fn publish(
                         catalog.join("mcp-servers").join(format!("{id}.toml")),
                         &target,
                     )
-                    .context("Allowlisted MCP not found")?;
+                    .context(ErrorCode::NotFound.says("Allowlisted MCP not found"))?;
                 }
             }
         }

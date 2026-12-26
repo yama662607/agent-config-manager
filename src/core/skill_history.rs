@@ -4,6 +4,7 @@ use crate::core::payload::is_payload;
 use crate::core::placement::{
     copy_dir_recursive, create_dir_link, stable_link_target, SkillPlacementMode,
 };
+use crate::error::ErrorCode;
 use crate::paths::{get_skill_path, get_state_dir};
 use crate::storage::{atomic_write, resource_lock_path, validate_id, FileLock};
 use crate::types::TargetName;
@@ -40,7 +41,7 @@ impl Scope {
         validate_id(skill)?;
         let root = root
             .canonicalize()
-            .context("Skill scope root does not exist")?;
+            .context(ErrorCode::NotFound.says("Skill scope root does not exist"))?;
         let mut destination = get_skill_path(&root, target, skill);
         if crate::paths::is_home_scope(&root) {
             if let Ok(relative) = destination.strip_prefix(crate::paths::home_dir()) {
@@ -210,7 +211,7 @@ fn check_destination(scope: &Scope, restoring: bool) -> anyhow::Result<()> {
 fn check_source(scope: &Scope, source: &Path) -> anyhow::Result<()> {
     let source = source
         .canonicalize()
-        .context("Skill source does not exist")?;
+        .context(ErrorCode::NotFound.says("Skill source does not exist"))?;
     // Reject self-referential links and copies whose temporary output would be traversed.
     if source.starts_with(&scope.destination) || scope.destination.starts_with(&source) {
         bail!("Skill source and destination must be separate, non-nested directories");
@@ -757,10 +758,9 @@ fn read_backup(scope: &Scope, id: &str) -> anyhow::Result<Backup> {
     let path = scope.directory()?.join("backups").join(id);
     reject_symlink_ancestors(&path)?;
     reject_symlink_ancestors(&path.join("manifest.json"))?;
-    let value: Backup = serde_json::from_slice(
-        &fs::read(path.join("manifest.json"))
-            .context("Backup does not exist in this skill/project/target scope")?,
-    )?;
+    let value: Backup = serde_json::from_slice(&fs::read(path.join("manifest.json")).context(
+        ErrorCode::NotFound.says("Backup does not exist in this skill/project/target scope"),
+    )?)?;
     if value.version != 1 || value.scope != *scope || value.id != id {
         bail!("Backup scope or format does not match this skill, project and target");
     }

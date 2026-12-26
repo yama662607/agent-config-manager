@@ -3,6 +3,7 @@ use crate::adapters::{
     set_mcp_enabled, validate_recipe,
 };
 use crate::catalog::store::{add_mcp, get_mcp, list_mcps};
+use crate::error::ErrorCode;
 use crate::paths::{get_agent_mcp_config_path, warn_unsupported_scope};
 use crate::types::{
     McpCatalogEntry, McpRecipe, McpState, McpStatus, McpWorkspaceStatus, ResourceSource,
@@ -103,7 +104,7 @@ pub fn resolve_native_server<'a>(
                 || owner.is_some_and(|entry| entry.id != id)
                 || ambiguous
             {
-                bail!("MCP identity conflict: {id} would modify unrelated server {}; use its exact native key only when intended",found.0);
+                bail!(ErrorCode::Conflict.says(format!("MCP identity conflict: {id} would modify unrelated server {}; use its exact native key only when intended",found.0)));
             }
         }
         return Ok(Some(found));
@@ -397,7 +398,10 @@ pub fn mcp_update(
                 let native = find_native_server(root, target, &entries, &server.name)?;
                 let (key, observed) = native.found.context("MCP changed during update")?;
                 if observed.recipe.as_ref() != server.deployed.get(&target) {
-                    bail!("MCP conflict: {} changed during update", server.name);
+                    bail!(ErrorCode::Conflict.says(format!(
+                        "MCP conflict: {} changed during update",
+                        server.name
+                    )));
                 }
                 candidates.push((
                     target,
@@ -469,7 +473,7 @@ pub fn mcp_adopt(
 pub fn local_recipe(source: &Path) -> anyhow::Result<McpRecipe> {
     let dir = source
         .canonicalize()
-        .context("Local MCP source directory not found")?;
+        .context(ErrorCode::NotFound.says("Local MCP source directory not found"))?;
     let python = dir.join("pyproject.toml");
     if python.is_file() {
         let raw: toml::Value = toml::from_str(&std::fs::read_to_string(python)?)?;

@@ -3,6 +3,7 @@ use crate::catalog::store::{get_skill, parse_skill_frontmatter};
 use crate::core::placement::{copy_dir_recursive, replace_directory};
 use crate::core::process::{run_bounded, BoundedOutput, Limits};
 use crate::core::validate::validate_skill_name;
+use crate::error::ErrorCode;
 use crate::paths::{format_home_path, get_catalog_skill_dir};
 use crate::storage::read_value;
 use anyhow::{bail, Context};
@@ -169,7 +170,7 @@ pub fn search_skills(query: &str) -> anyhow::Result<Value> {
 pub fn import_skill(source: &Path, name: Option<&str>, force: bool) -> anyhow::Result<String> {
     let source = source
         .canonicalize()
-        .context("Skill source does not exist")?;
+        .context(ErrorCode::NotFound.says("Skill source does not exist"))?;
     let source = if source.is_file() {
         source.parent().unwrap().to_path_buf()
     } else {
@@ -309,7 +310,7 @@ pub fn skill_outdated(id: Option<&str>, all: bool) -> anyhow::Result<Value> {
     let metadata = load_skills_metadata()?;
     let skills = crate::catalog::store::list_skills()?;
     if let Some(id) = id {
-        get_skill(id)?.context("Skill not found in catalog")?;
+        get_skill(id)?.context(ErrorCode::NotFound.says("Skill not found in catalog"))?;
     }
     let mut statuses = Vec::new();
     for skill in skills {
@@ -351,7 +352,7 @@ pub fn skill_outdated(id: Option<&str>, all: bool) -> anyhow::Result<Value> {
 }
 
 pub fn skill_metadata_entry(id: &str) -> anyhow::Result<SkillMetadataEntry> {
-    get_skill(id)?.context("Skill not found in catalog")?;
+    get_skill(id)?.context(ErrorCode::NotFound.says("Skill not found in catalog"))?;
     Ok(load_skills_metadata()?
         .skills
         .remove(id)
@@ -360,7 +361,7 @@ pub fn skill_metadata_entry(id: &str) -> anyhow::Result<SkillMetadataEntry> {
 
 /// The stored entry exactly as written, for display.
 pub fn skill_metadata(id: &str) -> anyhow::Result<Value> {
-    get_skill(id)?.context("Skill not found in catalog")?;
+    get_skill(id)?.context(ErrorCode::NotFound.says("Skill not found in catalog"))?;
     Ok(read_value(&crate::paths::get_skills_metadata_path())?
         .get("skills")
         .and_then(|v| v.get(id))

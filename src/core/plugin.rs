@@ -324,8 +324,8 @@ pub fn plugin_import(source: &Path, id: Option<&str>, force: bool) -> anyhow::Re
                 create_dir_link(&destination.join("skills").join(skill), stage)
             })?;
             update_skill_metadata(skill, |meta| {
-                meta["plugin"] = json!(id);
-                meta["sourceType"] = json!("plugin");
+                meta.plugin = Some(id.clone());
+                meta.source_type = Some("plugin".into());
                 Ok(())
             })?;
         }
@@ -603,7 +603,7 @@ fn plugin_install_unlocked(
                 {
                     let observed =
                         super::plugin_verification::observe_provider_plugin(root, id, target)?;
-                    if observed["installed"] != true {
+                    if observed.installed != Some(true) {
                         bail!("Grok reports an existing plugin, but its source could not be matched to this ACM deployment; existing installation was retained");
                     }
                     provider_command(target, root, &["plugin".into(), "update".into(), id.into()])?;

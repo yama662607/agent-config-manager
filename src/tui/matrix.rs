@@ -56,7 +56,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         .map(|s| {
             let mark = if app.marked.contains(&s.name) {
                 "[x] "
-            } else if s.source == "catalog" {
+            } else if s.source == crate::types::ResourceSource::Catalog {
                 "[ ] "
             } else {
                 "    "

@@ -1,8 +1,9 @@
 use crate::adapters::{get_mcp_servers, validate_recipe};
 use crate::catalog::store::load_catalog;
+use crate::core::discovery::DriftState;
 use crate::core::placement::inspect_skill_placement;
 use crate::paths::*;
-use crate::types::TargetName;
+use crate::types::{McpState, TargetName};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -304,7 +305,7 @@ pub fn run_doctor<P: AsRef<Path>>(
         Ok(status) => {
             for server in status.servers {
                 for (target, state) in server.state {
-                    if state == "differs" {
+                    if state == McpState::Differs {
                         report.add(
                             "Drift",
                             format!("{target}/{} differs from catalog", server.name),
@@ -327,15 +328,11 @@ pub fn run_doctor<P: AsRef<Path>>(
     }
     match crate::core::discovery::plugin_drift() {
         Ok(drift) => {
-            for plugin in drift.as_array().into_iter().flatten() {
-                if plugin["state"] != "current" {
+            for plugin in drift {
+                if plugin.state != DriftState::Current {
                     report.add(
                         "Plugins",
-                        format!(
-                            "{}: {}",
-                            plugin["name"].as_str().unwrap_or("plugin"),
-                            plugin["state"].as_str().unwrap_or("unknown")
-                        ),
+                        format!("{}: {}", plugin.name, plugin.state.as_str()),
                         CheckStatus::Warning,
                         None,
                     );

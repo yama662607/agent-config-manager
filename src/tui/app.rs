@@ -9,7 +9,9 @@ use crate::paths::{
     get_agent_mcp_config_path, get_catalog_plugin_dir, get_catalog_skill_dir, get_skill_path,
     home_dir,
 };
-use crate::types::{McpRecipe, McpStatus, PluginStatus, SkillStatus, TargetName};
+use crate::types::{
+    McpRecipe, McpState, McpStatus, PluginStatus, ResourceSource, SkillStatus, TargetName,
+};
 use anyhow::{bail, Context};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -196,7 +198,7 @@ impl App {
         self.marked.retain(|name| {
             self.skills
                 .iter()
-                .any(|s| &s.name == name && s.source == "catalog")
+                .any(|s| &s.name == name && s.source == ResourceSource::Catalog)
         });
         match get_mcp_workspace_status(&self.project_root, &self.targets) {
             Ok(status) => self.mcps = status.servers,
@@ -502,13 +504,9 @@ impl App {
                     &format!("MCPの設定を変更  {}", mcp.name),
                     targets,
                     |target| {
-                        let state = mcp
-                            .state
-                            .get(&target)
-                            .map(String::as_str)
-                            .unwrap_or("missing");
-                        let disable = !matches!(state, "missing" | "disabled");
-                        if state == "missing" {
+                        let state = mcp.state.get(&target).copied().unwrap_or(McpState::Missing);
+                        let disable = state.is_active();
+                        if state == McpState::Missing {
                             crate::core::mcp::mcp_add(
                                 &root,
                                 &mcp.name,

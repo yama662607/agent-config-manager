@@ -1,4 +1,4 @@
-use crate::catalog::metadata::{load_skills_metadata, update_skill_metadata};
+use crate::catalog::metadata::{load_skills_metadata, update_skill_metadata, SkillMetadataEntry};
 use crate::catalog::store::{get_skill, parse_skill_frontmatter};
 use crate::core::placement::{copy_dir_recursive, replace_directory};
 use crate::core::process::{run_bounded, BoundedOutput, Limits};
@@ -189,11 +189,13 @@ pub fn import_skill(source: &Path, name: Option<&str>, force: bool) -> anyhow::R
     if fs::symlink_metadata(&destination).is_ok() && !force {
         bail!("Skill {id} already exists; use --force to replace it");
     }
+    // Unreadable metadata must stop the import before the directory is replaced.
+    load_skills_metadata()?;
     replace_directory(&destination, |stage| copy_dir_recursive(&source, stage))?;
     update_skill_metadata(&id, |meta| {
-        meta["sourceUrl"] = json!(format_home_path(&source));
-        meta["sourceKind"] = json!("local");
-        meta["installedAt"] = json!(chrono::Utc::now().to_rfc3339());
+        meta.source_url = Some(format_home_path(&source));
+        meta.source_kind = Some("local".into());
+        meta.installed_at = Some(chrono::Utc::now().to_rfc3339());
         Ok(())
     })?;
     Ok(id)
@@ -210,10 +212,10 @@ pub fn install_skill(input: &str, name: Option<&str>, force: bool) -> anyhow::Re
     let skill = download_skill(input, name)?;
     import_skill(skill.directory.path(), Some(&skill.id), force)?;
     update_skill_metadata(&skill.id, |meta| {
-        meta["sourceUrl"] = json!(skill.source_url);
-        meta["sourceKind"] = json!("github");
-        meta["sourceRef"] = json!(skill.source_ref);
-        meta["forked"] = json!(false);
+        meta.source_url = Some(skill.source_url);
+        meta.source_kind = Some("github".into());
+        meta.source_ref = Some(skill.source_ref);
+        meta.forked = Some(false);
         Ok(())
     })?;
     Ok(skill.id)
@@ -337,8 +339,8 @@ pub fn skill_outdated(id: Option<&str>, all: bool) -> anyhow::Result<Value> {
                         status["detail"] = json!(error.to_string());
                     }
                 }
-                update_skill_metadata(&skill.id, |value| {
-                    value["upstreamCheckedAt"] = json!(chrono::Utc::now().to_rfc3339());
+                update_skill_metadata(&skill.id, |meta| {
+                    meta.upstream_checked_at = Some(chrono::Utc::now().to_rfc3339());
                     Ok(())
                 })?;
             }
@@ -348,6 +350,15 @@ pub fn skill_outdated(id: Option<&str>, all: bool) -> anyhow::Result<Value> {
     Ok(json!(statuses))
 }
 
+pub fn skill_metadata_entry(id: &str) -> anyhow::Result<SkillMetadataEntry> {
+    get_skill(id)?.context("Skill not found in catalog")?;
+    Ok(load_skills_metadata()?
+        .skills
+        .remove(id)
+        .unwrap_or_default())
+}
+
+/// The stored entry exactly as written, for display.
 pub fn skill_metadata(id: &str) -> anyhow::Result<Value> {
     get_skill(id)?.context("Skill not found in catalog")?;
     Ok(read_value(&crate::paths::get_skills_metadata_path())?

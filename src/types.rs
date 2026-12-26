@@ -215,12 +215,40 @@ impl SkillPlacementState {
     }
 }
 
+/// Where a listed skill or MCP server is defined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResourceSource {
+    Catalog,
+    /// Only in a provider's own configuration.
+    Inline,
+    Plugin,
+}
+
+/// One target's MCP definition compared with the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpState {
+    Synced,
+    Differs,
+    Disabled,
+    Inline,
+    Plugin,
+    Missing,
+}
+
+impl McpState {
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::Missing | Self::Disabled)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillStatus {
     pub name: String,
     pub enabled: bool,
     pub targets: Vec<TargetName>,
-    pub source: String,
+    pub source: ResourceSource,
     pub placement: HashMap<TargetName, SkillPlacementState>,
 }
 
@@ -239,8 +267,8 @@ pub struct McpStatus {
     pub enabled: bool,
     pub targets: Vec<TargetName>,
     pub recipe: McpRecipe,
-    pub source: String,
-    pub state: HashMap<TargetName, String>,
+    pub source: ResourceSource,
+    pub state: HashMap<TargetName, McpState>,
     pub deployed: HashMap<TargetName, McpRecipe>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog: Option<McpRecipe>,

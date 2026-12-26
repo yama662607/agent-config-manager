@@ -86,14 +86,15 @@ pub(super) fn draw(f: &mut Frame, app: &mut App, area: Rect) -> usize {
     if items.is_empty() {
         f.render_widget(Paragraph::new("該当なし。Esc で絞り込みを解除"), rows);
     }
+    let state = app.selection.state(app.active_tab);
     f.render_stateful_widget(
         List::new(items)
             .highlight_symbol("› ")
             .highlight_style(bold(TEXT).bg(SEL)),
         rows,
-        &mut app.skill_list_state,
+        state,
     );
     app.work.hits.list = rows;
-    app.work.hits.offset = app.skill_list_state.offset();
+    app.work.hits.offset = state.offset();
     rows.height.max(1) as usize
 }

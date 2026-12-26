@@ -136,7 +136,7 @@ impl App {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if key.code == Esc || (ctrl && key.code == Char('g')) {
-            self.overlay = None;
+            self.mode.resume();
             return Ok(());
         }
         match panel {
@@ -168,7 +168,7 @@ impl App {
                     Down | Char('j' | 'n') => {
                         *index = (*index + 1).min(self.work.sets.len().saturating_sub(1))
                     }
-                    Char('q') => self.overlay = None,
+                    Char('q') => self.mode.resume(),
                     Enter | Char('d') => {
                         let Some((name, names)) = self.work.sets.iter().nth(*index) else {
                             return Ok(());
@@ -191,7 +191,7 @@ impl App {
                         if marks.is_empty() {
                             bail!("現在のカタログには対象スキルがありません");
                         }
-                        self.overlay = None;
+                        self.mode.resume();
                         self.outcome = Some(Outcome::notice(format!(
                             "{name}  {}件選択  未登録{}件",
                             marks.len(),
@@ -200,7 +200,7 @@ impl App {
                         self.marked = marks;
                         self.filter = Filter::All;
                         self.search_query.clear();
-                        self.expanded = false;
+                        self.mode = super::mode::Mode::Browse(super::mode::Pane::List);
                         let i = self
                             .skills
                             .iter()
@@ -235,7 +235,7 @@ impl App {
             "セット「{name}」を{}しました",
             if delete { "削除" } else { "保存" }
         )));
-        self.overlay = None;
+        self.mode.resume();
         Ok(())
     }
 
@@ -323,7 +323,7 @@ impl App {
         let batch = !self.marked.is_empty();
         let selected = self
             .filtered_skills()
-            .get(self.selected_skill_index)
+            .get(self.index())
             .map(|s| s.name.clone());
         let mut plans = vec![];
         for target in targets {

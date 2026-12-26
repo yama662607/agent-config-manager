@@ -108,15 +108,9 @@ pub fn get_skill_workspace_status<P: AsRef<Path>>(
                         continue;
                     }
 
-                    let cat_dir = if catalog_skills.contains(&name) {
-                        Some(get_catalog_skill_dir(&name))
-                    } else {
-                        None
-                    };
-
                     // One unreadable copy must not hide the other skills; doctor reports the cause.
                     let placement =
-                        inspect_skill_placement(root, target, &name, cat_dir.as_deref())
+                        inspect_skill_placement(root, target, &name, &get_catalog_skill_dir(&name))
                             .unwrap_or(SkillPlacementState::Unlinked);
 
                     let status = skill_map

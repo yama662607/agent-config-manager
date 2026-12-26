@@ -289,6 +289,7 @@ fn finder_metadata_is_not_a_skill_change() {
     f.ok(&["-t", "codex", "skill", "add", "alpha"]);
     let copy = f.project.join(".codex/skills/alpha");
     write(&copy.join("scripts/.DS_Store"), "finder");
+    write(&copy.join(".git/HEAD"), "ref: refs/heads/main");
     assert_eq!(codex_placement(&f, "alpha"), "copy-current");
     write(&source.join(".DS_Store"), "finder");
     let preview = f.json(&["-g", "skill", "--dry-run", "import", import, "--force"]);
@@ -297,6 +298,10 @@ fn finder_metadata_is_not_a_skill_change() {
         serde_json::json!({"added": [], "modified": [], "removed": []})
     );
     write(&copy.join("SKILL.md"), "edited");
+    assert_eq!(codex_placement(&f, "alpha"), "copy-stale");
+
+    // A catalog directory that lost its SKILL.md is still what the copy came from.
+    fs::remove_file(f.catalog.join("skills/alpha/SKILL.md")).unwrap();
     assert_eq!(codex_placement(&f, "alpha"), "copy-stale");
 }
 

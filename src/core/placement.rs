@@ -24,7 +24,7 @@ pub fn inspect_skill_placement(
     project_root: &Path,
     target: TargetName,
     skill_id: &str,
-    source_dir: Option<&Path>,
+    source: &Path,
 ) -> anyhow::Result<SkillPlacementState> {
     let skill_path = get_skill_path(project_root, target, skill_id);
     let Ok(meta) = fs::symlink_metadata(&skill_path) else {
@@ -37,9 +37,9 @@ pub fn inspect_skill_placement(
             SkillPlacementState::Linked
         });
     }
-    let Some(source) = source_dir.filter(|dir| meta.is_dir() && dir.is_dir()) else {
+    if !meta.is_dir() || !source.is_dir() {
         return Ok(SkillPlacementState::Unlinked);
-    };
+    }
     Ok(if file_digests(&skill_path)? == file_digests(source)? {
         SkillPlacementState::CopyCurrent
     } else {

@@ -273,7 +273,7 @@ pub fn run_doctor<P: AsRef<Path>>(
         links(&mut report, &get_agent_skills_dir(root, target), fix, false)?;
         for skill in &catalog_skills {
             let source = get_catalog_skill_dir(skill);
-            if let Err(error) = inspect_skill_placement(root, target, skill, Some(&source)) {
+            if let Err(error) = inspect_skill_placement(root, target, skill, &source) {
                 report.add(
                     "Skills",
                     format!("{target}/{skill}: cannot compare the copy with the catalog"),

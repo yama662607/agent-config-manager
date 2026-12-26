@@ -63,18 +63,7 @@ impl TargetName {
     }
     pub fn available() -> Vec<Self> {
         crate::targets::global_registry()
-            .map(|r| {
-                r.all()
-                    .iter()
-                    .map(|instance| {
-                        if instance.builtin {
-                            instance.provider
-                        } else {
-                            Self::Profile(instance)
-                        }
-                    })
-                    .collect()
-            })
+            .map(|r| r.all().iter().map(|instance| instance.target()).collect())
             .unwrap_or_else(|_| Self::all().to_vec())
     }
 }

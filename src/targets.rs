@@ -22,6 +22,35 @@ pub struct TargetInstance {
     pub builtin: bool,
 }
 
+impl TargetInstance {
+    /// Built-in installations keep their provider identity; profiles carry their own paths.
+    pub fn target(&'static self) -> TargetName {
+        if self.builtin {
+            self.provider
+        } else {
+            TargetName::Profile(self)
+        }
+    }
+}
+
+/// Target IDs in `default_targets`; empty when the setting is absent.
+pub fn configured_default_targets(config: &toml::Table) -> anyhow::Result<Vec<String>> {
+    let Some(value) = config.get("default_targets") else {
+        return Ok(Vec::new());
+    };
+    value
+        .as_array()
+        .context("default_targets must be an array")?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .context("default_targets must contain strings")
+        })
+        .collect()
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Profile {
@@ -327,20 +356,7 @@ impl TargetRegistry {
         let values = match explicit {
             Some(values) => values,
             None => {
-                defaults = match config.get("default_targets") {
-                    None => Vec::new(),
-                    Some(value) => value
-                        .as_array()
-                        .context("default_targets must be an array")?
-                        .iter()
-                        .map(|value| {
-                            value
-                                .as_str()
-                                .map(str::to_owned)
-                                .context("default_targets must contain strings")
-                        })
-                        .collect::<anyhow::Result<Vec<_>>>()?,
-                };
+                defaults = configured_default_targets(config)?;
                 if defaults.is_empty() {
                     return Ok(self
                         .targets

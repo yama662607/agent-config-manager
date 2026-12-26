@@ -478,19 +478,24 @@ pub fn skill_link<P: AsRef<Path>>(
         anyhow::bail!("No SKILL.md found in {}", src.display());
     }
 
+    let distribute = || -> anyhow::Result<()> {
+        let Some(targets) = distribute_targets else {
+            return Ok(());
+        };
+        let root = if allow_home {
+            home_dir()
+        } else {
+            crate::paths::discover_project(&std::env::current_dir()?)?
+        };
+        skill_add(&root, &skill_id, targets, None)
+    };
+
     let catalog_skills_dir = get_catalog_skills_dir();
     fs::create_dir_all(&catalog_skills_dir)?;
 
     let dest = catalog_skills_dir.join(&skill_id);
     if dest.canonicalize().ok().as_ref() == Some(&src) {
-        if let Some(targets) = distribute_targets {
-            let root = if allow_home {
-                home_dir()
-            } else {
-                crate::paths::discover_project(&std::env::current_dir()?)?
-            };
-            skill_add(&root, &skill_id, targets, None)?;
-        }
+        distribute()?;
         return Ok(skill_id);
     }
     if src.starts_with(&dest) {
@@ -507,21 +512,9 @@ pub fn skill_link<P: AsRef<Path>>(
         }
     }
 
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&src, &dest)?;
-    #[cfg(windows)]
-    std::os::windows::fs::symlink_dir(&src, &dest)?;
+    crate::core::placement::create_dir_link(&src, &dest)?;
 
-    // If distribute targets are specified, immediately add to targets (Proposal 2)
-    if let Some(targets) = distribute_targets {
-        let root = if allow_home {
-            home_dir()
-        } else {
-            crate::paths::discover_project(&std::env::current_dir()?)?
-        };
-        skill_add(&root, &skill_id, targets, None)?;
-    }
-
+    distribute()?;
     Ok(skill_id)
 }
 

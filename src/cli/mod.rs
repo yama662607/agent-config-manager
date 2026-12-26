@@ -105,22 +105,14 @@ impl ContextOptions {
             bail!("The TUI manages provider scopes; use --catalog list/add/import for catalog operations");
         }
         let config = read_acm_config()?;
-        let no_configured_defaults = config
-            .get("default_targets")
-            .and_then(toml::Value::as_array)
-            .is_none_or(Vec::is_empty);
-        let targets = if !self.targets_explicit && no_configured_defaults {
+        let targets = if !self.targets_explicit
+            && crate::targets::configured_default_targets(&config)?.is_empty()
+        {
             let registry = crate::targets::global_registry()?;
             registry
                 .select(Some(&["all".into()]), &config)?
                 .into_iter()
-                .map(|instance| {
-                    if instance.builtin {
-                        instance.provider
-                    } else {
-                        TargetName::Profile(instance)
-                    }
-                })
+                .map(|instance| instance.target())
                 .collect()
         } else {
             self.targets.clone()
@@ -208,13 +200,7 @@ pub fn run_cli(cli: Cli) -> anyhow::Result<()> {
     };
     let mut targets: Vec<TargetName> = selected
         .into_iter()
-        .map(|instance| {
-            if instance.builtin {
-                instance.provider
-            } else {
-                TargetName::Profile(instance)
-            }
-        })
+        .map(|instance| instance.target())
         .collect();
     // Project MCP/skill files belong to the provider, not to an account.
     // Process a shared path once even when `all` includes several accounts.

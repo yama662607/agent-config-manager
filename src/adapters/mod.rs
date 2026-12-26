@@ -287,14 +287,7 @@ fn delegates_user_mcp_to_cli(target: TargetName, path: &Path) -> bool {
 /// Check whether the native CLI can mutate the resolved user MCP file.
 pub fn validate_mcp_mutation_target(target: TargetName, path: &Path) -> anyhow::Result<()> {
     if delegates_user_mcp_to_cli(target, path) {
-        if let TargetName::Profile(instance) = target {
-            if instance.mcp_config != instance.home_dir.join(".claude.json") {
-                anyhow::bail!(
-                    "profile {} has an MCP path that Claude CLI cannot select",
-                    instance.id
-                );
-            }
-        }
+        crate::core::plugin_verification::validate_provider_paths(target, "mcp")?;
     }
     Ok(())
 }
@@ -310,6 +303,21 @@ fn claude_command(target: TargetName, args: &[String]) -> anyhow::Result<()> {
         })
 }
 
+fn claude_remove(target: TargetName, key: &str) -> anyhow::Result<()> {
+    claude_command(
+        target,
+        &["mcp", "remove", key, "-s", "user"].map(String::from),
+    )
+}
+
+fn claude_add(target: TargetName, key: &str, server: &Value) -> anyhow::Result<()> {
+    let definition = serde_json::to_string(server)?;
+    claude_command(
+        target,
+        &["mcp", "add-json", key, &definition, "-s", "user"].map(String::from),
+    )
+}
+
 fn put_server(target: TargetName, path: &Path, key: &str, server: &Value) -> anyhow::Result<()> {
     if target == TargetName::DeepSeek {
         return deepseek::put_server(path, key, server);
@@ -320,40 +328,11 @@ fn put_server(target: TargetName, path: &Path, key: &str, server: &Value) -> any
             return Ok(());
         }
         if previous.is_some() {
-            claude_command(
-                target,
-                &[
-                    "mcp".into(),
-                    "remove".into(),
-                    key.into(),
-                    "-s".into(),
-                    "user".into(),
-                ],
-            )?;
+            claude_remove(target, key)?;
         }
-        if let Err(error) = claude_command(
-            target,
-            &[
-                "mcp".into(),
-                "add-json".into(),
-                key.into(),
-                serde_json::to_string(server)?,
-                "-s".into(),
-                "user".into(),
-            ],
-        ) {
+        if let Err(error) = claude_add(target, key, server) {
             if let Some(previous) = previous {
-                if let Err(rollback) = claude_command(
-                    target,
-                    &[
-                        "mcp".into(),
-                        "add-json".into(),
-                        key.into(),
-                        serde_json::to_string(&previous)?,
-                        "-s".into(),
-                        "user".into(),
-                    ],
-                ) {
+                if let Err(rollback) = claude_add(target, key, &previous) {
                     return Err(error.context(format!(
                         "Restoring the previous server also failed: {rollback}"
                     )));
@@ -386,16 +365,7 @@ fn delete_server(target: TargetName, path: &Path, key: &str) -> anyhow::Result<(
     }
     if delegates_user_mcp_to_cli(target, path) {
         if raw_servers(target, path)?.contains_key(key) {
-            claude_command(
-                target,
-                &[
-                    "mcp".into(),
-                    "remove".into(),
-                    key.into(),
-                    "-s".into(),
-                    "user".into(),
-                ],
-            )?;
+            claude_remove(target, key)?;
             if raw_servers(target, path)?.contains_key(key) {
                 bail!("Claude did not remove {key}");
             }
@@ -416,6 +386,16 @@ pub fn preview_mcp_add(
     server_name: &str,
     recipe: &McpRecipe,
 ) -> anyhow::Result<String> {
+    Ok(plan_mcp_add(target, path, server_name, recipe)?.0)
+}
+
+/// Resolve the native key and definition that adding a recipe would write.
+fn plan_mcp_add(
+    target: TargetName,
+    path: &Path,
+    server_name: &str,
+    recipe: &McpRecipe,
+) -> anyhow::Result<(String, Value)> {
     validate_mcp_mutation_target(target, path)?;
     validate_recipe(recipe)?;
     let configured = raw_servers(target, path)?;
@@ -430,12 +410,12 @@ pub fn preview_mcp_add(
     if !saved.is_object() {
         bail!("Invalid saved MCP definitions");
     }
-    native_definition(
+    let definition = native_definition(
         target,
         recipe,
         configured.get(&key).or_else(|| saved.get(&key)),
     )?;
-    Ok(key)
+    Ok((key, definition))
 }
 
 pub fn add_mcp_to_config<P: AsRef<Path>>(
@@ -446,20 +426,9 @@ pub fn add_mcp_to_config<P: AsRef<Path>>(
 ) -> anyhow::Result<String> {
     let path = config_path.as_ref();
     let _operation = FileLock::acquire(&operation_lock(path))?;
-    let key = preview_mcp_add(target, path, server_name, recipe)?;
-    let configured = raw_servers(target, path)?;
+    let (key, definition) = plan_mcp_add(target, path, server_name, recipe)?;
+    put_server(target, path, &key, &definition)?;
     let saved_path = disabled_path(path);
-    let saved = read_value(&saved_path)?;
-    put_server(
-        target,
-        path,
-        &key,
-        &native_definition(
-            target,
-            recipe,
-            configured.get(&key).or_else(|| saved.get(&key)),
-        )?,
-    )?;
     if saved_path.exists() {
         let mut saved = read_value(&saved_path)?;
         saved.as_object_mut().unwrap().remove(&key);

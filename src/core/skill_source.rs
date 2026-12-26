@@ -1,8 +1,9 @@
 use crate::catalog::metadata::{load_skills_metadata, update_skill_metadata};
 use crate::catalog::store::{get_skill, parse_skill_frontmatter};
 use crate::core::placement::{copy_dir_recursive, replace_directory};
+use crate::core::validate::validate_skill_name;
 use crate::paths::{format_home_path, get_catalog_skill_dir};
-use crate::storage::{read_value, validate_id};
+use crate::storage::read_value;
 use anyhow::{bail, Context};
 use reqwest::blocking::Client;
 use reqwest::Url;
@@ -176,7 +177,7 @@ pub fn import_skill(source: &Path, name: Option<&str>, force: bool) -> anyhow::R
     let id = name
         .map(str::to_owned)
         .unwrap_or_else(|| source.file_name().unwrap().to_string_lossy().into_owned());
-    validate_id(&id)?;
+    validate_skill_name(&id)?;
     let destination = get_catalog_skill_dir(&id);
     if destination.canonicalize().ok().as_ref() == Some(&source) {
         return Ok(id);
@@ -286,7 +287,7 @@ pub fn download_skill(input: &str, name: Option<&str>) -> anyhow::Result<Downloa
         .context("No SKILL.md at this GitHub path; specify the directory containing the skill")?;
     let frontmatter = parse_skill_frontmatter(&content);
     let id = name.map(str::to_owned).unwrap_or(frontmatter.name);
-    validate_id(&id)?;
+    validate_skill_name(&id)?;
     Ok(DownloadedSkill {
         directory: temporary,
         id,

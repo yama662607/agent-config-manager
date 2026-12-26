@@ -9,7 +9,7 @@ use crate::types::{
 };
 use anyhow::{bail, Context};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn match_entry<'a>(
     entries: &'a [McpCatalogEntry],
@@ -278,6 +278,25 @@ pub fn mcp_add<P: AsRef<Path>>(
     Ok(())
 }
 
+/// The native MCP file of a target and the key and definition that `name` refers to in it.
+struct NativeServer {
+    path: PathBuf,
+    found: Option<(String, crate::adapters::ServerInfo)>,
+}
+
+fn find_native_server(
+    root: &Path,
+    target: TargetName,
+    catalog: &[McpCatalogEntry],
+    name: &str,
+) -> anyhow::Result<NativeServer> {
+    let path = get_agent_mcp_config_path(root, target);
+    let servers = get_mcp_servers(target, &path)?;
+    let found = resolve_native_server(&servers, catalog, name)?
+        .map(|(key, server)| (key.clone(), server.clone()));
+    Ok(NativeServer { path, found })
+}
+
 pub fn mcp_remove<P: AsRef<Path>>(
     root: P,
     name: &str,
@@ -285,12 +304,10 @@ pub fn mcp_remove<P: AsRef<Path>>(
 ) -> anyhow::Result<()> {
     let catalog = list_mcps()?;
     for &target in targets {
-        let path = get_agent_mcp_config_path(root.as_ref(), target);
-        let servers = get_mcp_servers(target, &path)?;
-        let Some((key, _)) = resolve_native_server(&servers, &catalog, name)? else {
-            continue;
-        };
-        remove_mcp_from_config(target, path, key)?;
+        let native = find_native_server(root.as_ref(), target, &catalog, name)?;
+        if let Some((key, _)) = native.found {
+            remove_mcp_from_config(target, native.path, &key)?;
+        }
     }
     Ok(())
 }
@@ -303,17 +320,15 @@ pub fn mcp_enable<P: AsRef<Path>>(
     let entries = list_mcps()?;
     let mut changed = false;
     for &target in targets {
-        let path = get_agent_mcp_config_path(root.as_ref(), target);
-        let servers = get_mcp_servers(target, &path)?;
-        let key = resolve_native_server(&servers, &entries, name)?.map(|(key, _)| key);
-        if let Some(key) = key {
-            set_mcp_enabled(target, &path, key, true)?;
+        let native = find_native_server(root.as_ref(), target, &entries, name)?;
+        if let Some((key, _)) = native.found {
+            set_mcp_enabled(target, native.path, &key, true)?;
             changed = true;
         } else if let Some(entry) = entries
             .iter()
             .find(|e| e.id == name || sanitize_server_key(&e.id) == name)
         {
-            add_mcp_to_config(target, &path, name, &entry.recipe)?;
+            add_mcp_to_config(target, native.path, name, &entry.recipe)?;
             changed = true;
         }
     }
@@ -331,11 +346,9 @@ pub fn mcp_disable<P: AsRef<Path>>(
     let entries = list_mcps()?;
     let mut found = false;
     for &target in targets {
-        let path = get_agent_mcp_config_path(root.as_ref(), target);
-        let servers = get_mcp_servers(target, &path)?;
-        let key = resolve_native_server(&servers, &entries, name)?.map(|(key, _)| key);
-        if let Some(key) = key {
-            set_mcp_enabled(target, &path, key, false)?;
+        let native = find_native_server(root.as_ref(), target, &entries, name)?;
+        if let Some((key, _)) = native.found {
+            set_mcp_enabled(target, native.path, &key, false)?;
             found = true;
         }
     }
@@ -378,18 +391,16 @@ pub fn mcp_update(
                 .get(&target)
                 .is_some_and(|recipe| !recipes_match(recipe, &entry.recipe))
             {
-                let path = get_agent_mcp_config_path(root, target);
-                let native = get_mcp_servers(target, &path)?;
-                let (key, observed) = resolve_native_server(&native, &entries, &server.name)?
-                    .context("MCP changed during update")?;
+                let native = find_native_server(root, target, &entries, &server.name)?;
+                let (key, observed) = native.found.context("MCP changed during update")?;
                 if observed.recipe.as_ref() != server.deployed.get(&target) {
                     bail!("MCP conflict: {} changed during update", server.name);
                 }
                 candidates.push((
                     target,
-                    path,
-                    key.clone(),
-                    observed.clone(),
+                    native.path,
+                    key,
+                    observed,
                     entry.recipe.clone(),
                     server.name.clone(),
                 ));

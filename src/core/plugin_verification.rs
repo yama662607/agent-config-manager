@@ -659,3 +659,56 @@ pub fn compatibility_report(id: &str, targets: &[TargetName]) -> anyhow::Result<
         json!({"id":id,"targets":reports,"evidence":"isolated native skills-only lifecycle, 2026-09-05","scopeNote":"Codex, Antigravity and Grok native installations use home scope; Claude also supports project scope","runtimeGuarantee":false}),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_listings_accept_known_schemas_and_reject_the_rest() {
+        use TargetName::*;
+        for (target, raw, count) in [
+            (
+                Claude,
+                r#"[{"id":"a@acm","scope":"user","enabled":true}]"#,
+                1,
+            ),
+            (
+                Codex,
+                r#"{"installed":[{"pluginId":"a@acm","marketplaceName":"acm","installed":true}]}"#,
+                1,
+            ),
+            (
+                Grok,
+                r#"[{"name":"a","status":"installed","enabled":null}]"#,
+                1,
+            ),
+            (Antigravity, r#"{"imports":[{"name":"a"}]}"#, 1),
+            (Antigravity, "No imported plugins.\n", 0),
+            (DeepSeek, "[]", 0),
+        ] {
+            let listing = parse_listing(target, raw).unwrap();
+            assert_eq!(listing.entries.len(), count, "{target}: {raw}");
+        }
+        for (target, raw) in [
+            (Claude, "not json"),
+            (Claude, "{}"),
+            (Claude, r#"[{"id":"","scope":"user"}]"#),
+            (Claude, r#"[{"id":"a","scope":"elsewhere"}]"#),
+            (Claude, r#"[{"id":"a","scope":"project"}]"#),
+            (Claude, r#"[{"id":"a","scope":"user","enabled":"yes"}]"#),
+            (
+                Codex,
+                r#"{"installed":[{"pluginId":"a","installed":true}]}"#,
+            ),
+            (
+                Codex,
+                r#"{"installed":[{"pluginId":"a","marketplaceName":"m","installed":false}]}"#,
+            ),
+            (Grok, r#"[{"name":"a","status":"pending"}]"#),
+            (Grok, "No imported plugins."),
+        ] {
+            assert!(parse_listing(target, raw).is_err(), "{target}: {raw}");
+        }
+    }
+}

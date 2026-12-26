@@ -351,3 +351,54 @@ pub fn skill_metadata(id: &str) -> anyhow::Result<Value> {
         .cloned()
         .unwrap_or_else(|| json!({})))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_urls_resolve_repository_revision_and_directory() {
+        for (url, expected) in [
+            ("https://github.com/o/r", ("o", "r", "HEAD", "")),
+            ("https://github.com/o/r.git", ("o", "r", "HEAD", "")),
+            (
+                "https://github.com/o/r/tree/v1/a/b",
+                ("o", "r", "v1", "a/b"),
+            ),
+            (
+                "https://github.com/o/r/blob/v1/a/SKILL.md",
+                ("o", "r", "v1", "a"),
+            ),
+            (
+                "https://github.com/o/r/blob/v1/SKILL.md",
+                ("o", "r", "v1", ""),
+            ),
+            (
+                "https://raw.githubusercontent.com/o/r/v1/a/SKILL.md",
+                ("o", "r", "v1", "a"),
+            ),
+        ] {
+            let source = parse_github_source(url).unwrap();
+            assert_eq!(
+                (
+                    source.owner.as_str(),
+                    source.repo.as_str(),
+                    source.reference.as_str(),
+                    source.path.as_str()
+                ),
+                expected,
+                "{url}"
+            );
+        }
+        for url in [
+            "http://github.com/o/r",
+            "https://example.com/o/r",
+            "https://github.com/o",
+            "https://github.com/o/r/issues/1",
+            "https://github.com/o/r/tree",
+            "https://raw.githubusercontent.com/o/r",
+        ] {
+            assert!(parse_github_source(url).is_err(), "{url}");
+        }
+    }
+}

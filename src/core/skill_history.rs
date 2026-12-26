@@ -871,3 +871,58 @@ pub fn restore_skill_backup(
     report["undoBackupId"] = json!(undo);
     Ok(report)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(kind: &str, digest: Option<&str>) -> Entry {
+        Entry {
+            kind: kind.into(),
+            digest: digest.map(str::to_owned),
+            link: None,
+            mode: 0o644,
+        }
+    }
+    fn directory(files: &[(&str, &str)]) -> Tree {
+        let mut tree = Tree::from([(String::new(), entry("directory", None))]);
+        tree.extend(
+            files
+                .iter()
+                .map(|(name, digest)| (name.to_string(), entry("file", Some(digest)))),
+        );
+        tree
+    }
+
+    #[test]
+    fn changes_classify_paths_and_treat_absence_as_empty() {
+        let before = directory(&[("same", "1"), ("edited", "1"), ("gone", "1")]);
+        let after = directory(&[("same", "1"), ("edited", "2"), ("new", "1")]);
+        assert_eq!(
+            changes(Some(&before), Some(&after)),
+            json!({"added":["new"],"removed":["gone"],"modified":["edited"]})
+        );
+        assert_eq!(
+            changes(None, Some(&directory(&[("a", "1")]))),
+            json!({"added":["","a"],"removed":[],"modified":[]})
+        );
+    }
+
+    #[test]
+    fn only_unrecorded_or_locally_edited_copies_conflict() {
+        let desired = directory(&[("a", "new")]);
+        let deployed = directory(&[("a", "old")]);
+        let edited = directory(&[("a", "edited")]);
+        let link = Tree::from([(String::new(), entry("link", None))]);
+        assert_eq!(conflict(None, None, &desired), None);
+        assert_eq!(conflict(Some(&desired), None, &desired), None);
+        assert_eq!(conflict(Some(&link), None, &desired), None);
+        assert_eq!(conflict(Some(&deployed), Some(&deployed), &desired), None);
+        assert!(conflict(Some(&edited), Some(&deployed), &desired)
+            .unwrap()
+            .contains("Local edits"));
+        assert!(conflict(Some(&edited), None, &desired)
+            .unwrap()
+            .contains("no deployment baseline"));
+    }
+}

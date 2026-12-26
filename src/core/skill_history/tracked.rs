@@ -448,3 +448,36 @@ fn text_changes(out: &mut Vec<String>, old: &[&str], new: &[&str], prefix: usize
         ));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(old: &[&str], new: &[&str], prefix: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        text_changes(&mut out, old, new, prefix);
+        out
+    }
+
+    #[test]
+    fn text_changes_split_hunks_around_unchanged_lines() {
+        assert_eq!(
+            lines(&["a", "same", "b"], &["A", "same", "b", "c"], 10),
+            ["@@ -11 +11 @@", "- a", "+ A", "@@ -14 +14 @@", "+ c"]
+        );
+        assert!(lines(&["same"], &["same"], 0).is_empty());
+    }
+
+    #[test]
+    fn text_changes_are_bounded_and_strip_control_characters() {
+        let old = vec!["x"; 500];
+        let output = lines(&old, &[], 0);
+        assert_eq!(output.len(), 121);
+        assert!(output.last().unwrap().contains("省略"));
+        let long = format!("\u{1b}{}", "y".repeat(241));
+        assert_eq!(
+            lines(&[], &[&long], 0)[1],
+            format!("+ {}…", "y".repeat(240))
+        );
+    }
+}

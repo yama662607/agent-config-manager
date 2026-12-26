@@ -1460,3 +1460,25 @@ pub fn run_tui_tab(
     terminal.show_cursor()?;
     app.save_position()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_commands_keep_quoted_and_escaped_words() {
+        for (command, expected) in [
+            ("vim", vec!["vim"]),
+            ("  code   --wait ", vec!["code", "--wait"]),
+            ("'/a b/edit' \"x y\"", vec!["/a b/edit", "x y"]),
+            (r"/a\ b/edit", vec!["/a b/edit"]),
+            (r"C:\bin\edit.exe", vec![r"C:\bin\edit.exe"]),
+            ("edit ''", vec!["edit", ""]),
+        ] {
+            assert_eq!(editor_arguments(command).unwrap(), expected, "{command}");
+        }
+        for command in ["", "  ", "''", "'open", "\"open"] {
+            assert!(editor_arguments(command).is_err(), "{command:?}");
+        }
+    }
+}

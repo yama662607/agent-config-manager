@@ -172,3 +172,33 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::McpRecipe;
+    use std::collections::HashMap;
+
+    #[test]
+    fn rows_match_every_query_word_within_the_selected_filter() {
+        let status = McpStatus {
+            name: "Alpha Server".into(),
+            enabled: true,
+            targets: vec![TargetName::Codex],
+            recipe: McpRecipe::default(),
+            source: "catalog".into(),
+            state: HashMap::from([(TargetName::Codex, "differs".into())]),
+            deployed: HashMap::new(),
+            catalog: None,
+            plugin: Some("Toolbox".into()),
+        };
+        let row = Row::Mcp(&status);
+        assert!(row.matches(Filter::All, ""));
+        assert!(row.matches(Filter::All, "alpha server"));
+        assert!(row.matches(Filter::All, "alpha toolbox"));
+        assert!(!row.matches(Filter::All, "alpha missing"));
+        assert!(row.matches(Filter::Attention, "alpha"));
+        assert!(row.matches(Filter::Active, ""));
+        assert!(!row.matches(Filter::Inactive, ""));
+    }
+}

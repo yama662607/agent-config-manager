@@ -129,6 +129,24 @@ impl ContextOptions {
     }
 }
 
+/// Search values, not schema keys. Environment variable names are user data stored as keys.
+fn contains_text(value: &Value, needle: &str) -> bool {
+    let has = |text: &str| text.to_lowercase().contains(needle);
+    match value {
+        Value::Null => false,
+        Value::String(text) => has(text),
+        Value::Array(values) => values.iter().any(|value| contains_text(value, needle)),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            contains_text(value, needle)
+                || key == "env"
+                    && value
+                        .as_object()
+                        .is_some_and(|variables| variables.keys().any(|name| has(name)))
+        }),
+        scalar => has(&scalar.to_string()),
+    }
+}
+
 pub fn filtered(items: Vec<Value>, filters: &Filters, metadata: &Value) -> Vec<Value> {
     items
         .into_iter()
@@ -164,9 +182,8 @@ pub fn filtered(items: Vec<Value>, filters: &Filters, metadata: &Value) -> Vec<V
                 return None;
             }
             if filters.search.as_ref().is_some_and(|search| {
-                !format!("{item} {meta}")
-                    .to_lowercase()
-                    .contains(&search.to_lowercase())
+                let needle = search.to_lowercase();
+                !contains_text(&item, &needle) && !contains_text(&meta, &needle)
             }) {
                 return None;
             }

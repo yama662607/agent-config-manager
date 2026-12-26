@@ -67,3 +67,21 @@ description: Comprehensive testing skill for AI agent workflow validation.
         issues
     );
 }
+
+fn description_issues(description: &str) -> Vec<String> {
+    validate_skill_content(
+        &format!("---\nname: my-skill\ndescription: {description}\n---\n"),
+        "my-skill",
+    )
+    .into_iter()
+    .map(|issue| issue.message)
+    .collect()
+}
+
+#[test]
+fn description_length_counts_characters_not_bytes() {
+    assert!(description_issues("日本語です")[0].contains("(5 chars)"));
+    assert!(description_issues(&"あ".repeat(20)).is_empty());
+    assert!(description_issues(&"あ".repeat(500)).is_empty());
+    assert!(description_issues(&"あ".repeat(501))[0].contains("(501 chars)"));
+}

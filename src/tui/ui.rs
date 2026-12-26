@@ -1122,3 +1122,23 @@ pub fn render(f: &mut Frame, app: &mut App) {
     }
     guide(f, app, bottom);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_fills_the_exact_display_width() {
+        for (text, width, expected) in [
+            ("abc", 5, "abc  "),
+            ("abcdef", 4, "abc…"),
+            ("日本語", 6, "日本語"),
+            ("日本語", 5, "日本…"),
+            ("日本語", 4, "日… "),
+            ("a\tb", 3, "ab "),
+            ("abc", 0, ""),
+        ] {
+            assert_eq!(fit(text, width), expected, "{text:?} at {width}");
+        }
+    }
+}

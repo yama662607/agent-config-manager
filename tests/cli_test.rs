@@ -794,3 +794,53 @@ home_dir = "~/.codex-work"
         assert!(f.home.join(path).is_file(), "missing {path}");
     }
 }
+
+#[test]
+fn search_matches_values_and_environment_names_but_not_schema_keys() {
+    let f = Fixture::new();
+    f.ok(&[
+        "-g",
+        "mcp",
+        "add",
+        "alpha",
+        "--command",
+        "Echo",
+        "--env",
+        "FIXTURE_REGION=tokyo",
+    ]);
+    f.ok(&["-g", "mcp", "add", "beta", "--command", "cat"]);
+    f.file(
+        "catalog/mcps-metadata.toml",
+        "[mcps.beta]\ncategory = \"storage\"\n",
+    );
+    let found = |query: &str| -> Vec<String> {
+        f.json(&["-g", "mcp", "list", "--search", query])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(found("ALPHA"), ["alpha"]);
+    assert_eq!(found("echo"), ["alpha"]);
+    assert_eq!(found("tokyo"), ["alpha"]);
+    assert_eq!(found("fixture_region"), ["alpha"]);
+    assert_eq!(found("storage"), ["beta"]);
+    for key in ["displayName", "recipe", "category", "\":"] {
+        assert!(found(key).is_empty(), "schema key {key} must not match");
+    }
+
+    f.file(
+        "home/.codex/skills/demo/SKILL.md",
+        "---\nname: demo\ndescription: Demonstration skill\n---\n",
+    );
+    let skills = |query: &str| {
+        f.json(&["--home", "skill", "list", "--search", query])["skills"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(skills("demo"), 1);
+    assert_eq!(skills("codex"), 1);
+    assert_eq!(skills("placement"), 0);
+}

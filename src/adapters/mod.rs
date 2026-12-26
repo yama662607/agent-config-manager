@@ -608,3 +608,86 @@ pub fn set_mcp_enabled<P: AsRef<Path>>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recipe(value: Value) -> McpRecipe {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn server_keys_keep_safe_names_and_reduce_package_names() {
+        for (name, key) in [
+            ("already_safe-1", "already_safe-1"),
+            ("@scope/server-files", "files"),
+            ("@scope/notes-mcp", "notes"),
+            ("bad name!", "bad_name"),
+            ("日本", "server"),
+            ("", "server"),
+        ] {
+            assert_eq!(sanitize_server_key(name), key, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn packages_are_inferred_only_from_package_runners() {
+        let package = |command: &str, args: &[&str]| {
+            infer_package(&recipe(json!({"command":command,"args":args}))).map(str::to_owned)
+        };
+        assert_eq!(package("npx", &["-y", "pkg", "arg"]).unwrap(), "pkg");
+        assert_eq!(package("pnpm", &["dlx", "pkg"]).unwrap(), "pkg");
+        assert_eq!(package("npx", &["-y"]), None);
+        assert_eq!(package("node", &["pkg"]), None);
+        assert_eq!(infer_package(&recipe(json!({"command":"npx"}))), None);
+    }
+
+    #[test]
+    fn native_recipes_normalize_url_aliases_and_transports() {
+        for field in ["url", "serverUrl", "httpUrl"] {
+            let parsed = recipe_from_native(&json!({field:"https://example.com"})).unwrap();
+            assert_eq!(parsed.url.as_deref(), Some("https://example.com"));
+            assert_eq!(parsed.transport, Some(TransportType::Http));
+        }
+        let transport = |value| recipe_from_native(&value).unwrap().transport.unwrap();
+        assert_eq!(
+            transport(json!({"url":"https://example.com","type":"sse"})),
+            TransportType::Sse
+        );
+        assert_eq!(
+            transport(json!({"url":"https://example.com","transport":"streamable-http"})),
+            TransportType::Http
+        );
+        assert_eq!(transport(json!({"command":"echo"})), TransportType::Stdio);
+        assert!(recipe_from_native(&json!("echo")).is_err());
+        assert!(recipe_from_native(&json!({"command":1})).is_err());
+    }
+
+    #[test]
+    fn recipes_require_one_endpoint_and_safe_values() {
+        for valid in [
+            json!({"command":"echo","env":{"_A1":"x"}}),
+            json!({"url":"http://localhost","transport":"sse"}),
+        ] {
+            validate_recipe(&recipe(valid)).unwrap();
+        }
+        for invalid in [
+            json!({}),
+            json!({"command":"  "}),
+            json!({"command":"echo","url":"https://example.com"}),
+            json!({"command":"echo","transport":"http"}),
+            json!({"url":"https://example.com","transport":"stdio"}),
+            json!({"url":"file:///etc/passwd"}),
+            json!({"command":"echo\n"}),
+            json!({"command":"echo","env":{"1A":"x"}}),
+            json!({"command":"echo","env":{"A-B":"x"}}),
+            json!({"command":"echo","env":{"A":"\0"}}),
+        ] {
+            assert!(
+                validate_recipe(&recipe(invalid.clone())).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+}

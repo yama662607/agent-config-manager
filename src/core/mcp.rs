@@ -511,3 +511,116 @@ pub fn local_recipe(source: &Path) -> anyhow::Result<McpRecipe> {
         dir.display()
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::ServerInfo;
+
+    fn entry(id: &str, recipe: McpRecipe) -> McpCatalogEntry {
+        McpCatalogEntry {
+            id: id.into(),
+            display_name: id.into(),
+            description: String::new(),
+            recipe,
+            added_at: String::new(),
+            tags: Vec::new(),
+        }
+    }
+    fn command(name: &str) -> McpRecipe {
+        McpRecipe {
+            command: Some(name.into()),
+            ..Default::default()
+        }
+    }
+    fn servers(items: &[(&str, McpRecipe)]) -> HashMap<String, ServerInfo> {
+        items
+            .iter()
+            .map(|(key, recipe)| {
+                (
+                    key.to_string(),
+                    ServerInfo {
+                        enabled: true,
+                        recipe: Some(recipe.clone()),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn catalog_entries_match_by_id_then_package_then_unique_recipe() {
+        let id = |entries: &[McpCatalogEntry], name: &str, recipe: &McpRecipe| {
+            match_entry(entries, name, recipe).map(|entry| entry.id.clone())
+        };
+        let entries = [
+            entry("one", package_recipe("pkg-one")),
+            entry("two", command("two-bin")),
+        ];
+        assert_eq!(
+            id(&entries, "two", &package_recipe("pkg-one")).unwrap(),
+            "two"
+        );
+        assert_eq!(
+            id(&entries, "other", &package_recipe("pkg-one")).unwrap(),
+            "one"
+        );
+        assert_eq!(id(&entries, "other", &command("two-bin")).unwrap(), "two");
+        assert_eq!(id(&entries, "other", &command("unknown")), None);
+
+        let duplicates = [entry("a", command("same")), entry("b", command("same"))];
+        assert_eq!(id(&duplicates, "other", &command("same")), None);
+    }
+
+    #[test]
+    fn recipes_compare_with_implicit_transport_and_empty_collections() {
+        let explicit = McpRecipe {
+            args: Some(Vec::new()),
+            env: Some(HashMap::new()),
+            transport: Some(TransportType::Stdio),
+            ..command("echo")
+        };
+        assert!(recipes_match(&command("echo"), &explicit));
+        assert!(!recipes_match(&command("echo"), &command("cat")));
+    }
+
+    #[test]
+    fn native_servers_resolve_by_key_or_identity_and_reject_other_owners() {
+        let catalog = [entry(
+            "@scope/server-files",
+            package_recipe("@scope/server-files"),
+        )];
+        let key = |servers: &HashMap<String, ServerInfo>, id: &str| {
+            resolve_native_server(servers, &catalog, id)
+                .map(|found| found.map(|(key, _)| key.clone()))
+        };
+        let exact = servers(&[("custom", command("anything"))]);
+        assert_eq!(key(&exact, "custom").unwrap().unwrap(), "custom");
+        assert_eq!(key(&exact, "missing").unwrap(), None);
+
+        let owned = servers(&[("files", package_recipe("@scope/server-files"))]);
+        assert_eq!(
+            key(&owned, "@scope/server-files").unwrap().unwrap(),
+            "files"
+        );
+        let renamed = servers(&[("mine", package_recipe("@scope/server-files"))]);
+        assert_eq!(
+            key(&renamed, "@scope/server-files").unwrap().unwrap(),
+            "mine"
+        );
+
+        let foreign = servers(&[("files", package_recipe("@other/server-files"))]);
+        assert!(key(&foreign, "@scope/server-files")
+            .unwrap_err()
+            .to_string()
+            .contains("identity conflict"));
+        let twice = servers(&[
+            ("first", package_recipe("@scope/server-files")),
+            ("second", package_recipe("@scope/server-files")),
+        ]);
+        assert!(key(&twice, "@scope/server-files")
+            .unwrap_err()
+            .to_string()
+            .contains("Ambiguous"));
+    }
+}

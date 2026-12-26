@@ -142,25 +142,26 @@ pub fn validate_skill_content(content: &str, expected_dir_name: &str) -> Vec<Val
             if let Some(desc_val) = val.get("description") {
                 if let Some(desc) = desc_val.as_str() {
                     let trimmed = desc.trim();
+                    let length = trimmed.chars().count();
                     if trimmed.is_empty() {
                         issues.push(ValidationIssue {
                             severity: IssueSeverity::Error,
                             message: "'description' in frontmatter cannot be empty".to_string(),
                         });
-                    } else if trimmed.len() < 20 {
+                    } else if length < 20 {
                         issues.push(ValidationIssue {
                             severity: IssueSeverity::Warning,
                             message: format!(
                                 "Short description ({} chars). Recommended: 50-300 characters for agent discovery.",
-                                trimmed.len()
+                                length
                             ),
                         });
-                    } else if trimmed.len() > 500 {
+                    } else if length > 500 {
                         issues.push(ValidationIssue {
                             severity: IssueSeverity::Warning,
                             message: format!(
                                 "Long description ({} chars). Recommended: <= 500 characters.",
-                                trimmed.len()
+                                length
                             ),
                         });
                     }

@@ -197,3 +197,38 @@ pub fn resource_lock_path(path: &Path) -> PathBuf {
         Sha256::digest(key.to_string_lossy().as_bytes())
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn toml_updates_touch_only_changed_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "# top\nkeep = 1 # inline\ngone = true\n\n# table\n[server]\n# nested\nurl = 'x'\nport = 1\n",
+        )
+        .unwrap();
+        let mut value = read_value(&path).unwrap();
+        value.as_object_mut().unwrap().remove("gone");
+        value["server"]["port"] = json!(2);
+        value["added"] = json!({"list": [1, 2]});
+        write_value(&path, &value).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        for kept in [
+            "# top",
+            "keep = 1 # inline",
+            "# table",
+            "# nested",
+            "url = 'x'",
+        ] {
+            assert!(text.contains(kept), "{kept} missing from\n{text}");
+        }
+        assert!(!text.contains("gone"));
+        assert_eq!(read_value(&path).unwrap(), value);
+    }
+}

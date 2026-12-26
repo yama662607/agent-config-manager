@@ -851,10 +851,19 @@ fn doctor_reports_comparisons_it_could_not_complete() {
     let healthy = f.json(&["--home", "-t", "codex", "doctor"]);
     assert_eq!(healthy["has_errors"], false);
 
+    let doctor = || {
+        let output = f.run(&["--home", "-t", "codex", "doctor", "--json"]);
+        assert!(!output.status.success());
+        String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
+    };
+    f.file("source/plugin.json", r#"{"name":"moved"}"#);
+    let source = f.temp.path().join("source");
+    f.ok(&["plugin", "import", source.to_str().unwrap()]);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("absent", source.join("dangling")).unwrap();
+        assert!(doctor().contains("Could not compare plugins with their sources"));
+    }
     f.file("catalog/plugins/broken/plugin.json", "{ not json");
-    let output = f.run(&["--home", "-t", "codex", "doctor", "--json"]);
-    assert!(!output.status.success());
-    let text = [output.stdout, output.stderr].concat();
-    let text = String::from_utf8_lossy(&text);
-    assert!(text.contains("Could not compare"), "{text}");
+    assert!(doctor().contains("Could not compare MCP definitions with the catalog"));
 }

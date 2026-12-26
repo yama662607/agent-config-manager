@@ -184,7 +184,7 @@ fn merge_entry(previous: &serde_yaml::Value, managed: &serde_yaml::Mapping) -> s
         let config = merge(
             previous.get("config"),
             config,
-            &["url", "headers", "command", "args", "env", "cwd"],
+            &["enabled", "url", "headers", "command", "args", "env", "cwd"],
         );
         entry.insert("config".into(), config.into());
     }

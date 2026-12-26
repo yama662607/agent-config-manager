@@ -148,7 +148,7 @@ fn deepseek_updates_preserve_fields_acm_does_not_manage() {
     let path = dir.path().join("cordis.patch.yml");
     std::fs::write(
         &path,
-        "- insert:\n  - id: mcp-demo\n    name: '@deepseek-ai/dsh-mcp-client'\n    priority: 7\n    config:\n      serverName: demo\n      transport: stdio\n      command: old\n      args: [stale]\n      timeoutMs: 9000\n",
+        "- insert:\n  - id: mcp-demo\n    name: '@deepseek-ai/dsh-mcp-client'\n    priority: 7\n    config:\n      serverName: demo\n      transport: stdio\n      command: old\n      args: [stale]\n      timeoutMs: 9000\n      enabled: true\n",
     )
     .unwrap();
     let entry = || {
@@ -175,6 +175,7 @@ fn deepseek_updates_preserve_fields_acm_does_not_manage() {
     assert_eq!(entry()["disabled"], true);
 
     let observed = get_mcp_servers(TargetName::DeepSeek, &path).unwrap()["demo"].clone();
+    assert!(!observed.enabled);
     let remote = McpRecipe {
         url: Some("https://example.com/mcp".into()),
         ..Default::default()
